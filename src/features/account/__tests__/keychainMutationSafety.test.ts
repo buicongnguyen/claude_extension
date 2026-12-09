@@ -29,9 +29,11 @@ vi.mock("child_process", () => ({ execFileSync: (...args: unknown[]) => security
 
 import { closeProfileVault, initializeProfileVault } from "../profileVault";
 import { readAccountSnapshot } from "../accountSnapshot";
-import { readCredentials, KEYCHAIN_SERVICE } from "../credentials";
+import { readCredentials, readCredentialsForWrite, KEYCHAIN_SERVICE } from "../credentials";
 import { clearClaudeJsonCache } from "../../../core/claudeJsonCache";
-import { saveProfile, switchProfile, findInterruptedSwitch } from "../profiles";
+import {
+  saveProfile, switchProfile, findInterruptedSwitch, getActiveProfileSlug, liveOwnerSlug, removeProfile,
+} from "../profiles";
 import { switchProfileWithConfirmation } from "../../sessions/profileActions";
 
 const originalPlatform = process.platform;
@@ -124,7 +126,10 @@ describe("fresh reads under account mutation locks", () => {
   });
 
   it("never asks, and never files two changed opaque tokens hidden by a prior UI read until their owner is certain", async () => {
-    seedAccounts(); login("alice"); readCredentials();
+    // Once the 3 s Keychain cache has expired, the panel's read sees alice's
+    // exact saved tokens, which proves the owner; it then caches them.
+    seedAccounts(); login("alice"); readCredentialsForWrite();
+    expect(getActiveProfileSlug()).toBe("account-1");
     keychainRaw = tokens("alice", "rotated");
     const warning = vi.spyOn(vscode.window, "showWarningMessage");
     expect(await switchProfileWithConfirmation("account-2")).toMatchObject({ ok: false, error: "identity-settling" });
@@ -135,6 +140,35 @@ describe("fresh reads under account mutation locks", () => {
     expect((await switchProfileWithConfirmation("account-2")).ok).toBe(true);
     expect(warning).not.toHaveBeenCalled();
     expect(snapshot("account-1").credsRaw).toBe(tokens("alice", "rotated"));
+  });
+
+  it("asks instead of filing unseen tokens when ~/.claude.json contradicts the proven owner", async () => {
+    // Bob was proven live last; then ~/.claude.json names alice (a stale
+    // writer or a /login the extension never saw) beside unseen tokens.
+    seedAccounts(); expect(liveOwnerSlug()).toBe("account-2");
+    login("alice"); keychainRaw = tokens("someone", "unseen");
+    identityRewritten();
+    const warning = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue(undefined);
+    expect(await switchProfileWithConfirmation("account-2")).toMatchObject({ ok: false });
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining("Which account"), expect.anything(),
+      expect.anything(), expect.anything());
+    // Nothing was filed and nothing was replaced.
+    expect(snapshot("account-1").credsRaw).toBe(tokens("alice"));
+    expect(snapshot("account-2").credsRaw).toBe(tokens("bob"));
+    expect(keychainRaw).toBe(tokens("someone", "unseen"));
+    expect(fs.existsSync(journal)).toBe(false);
+  });
+
+  it("files the unseen tokens under the slot the user names", async () => {
+    seedAccounts(); login("alice"); keychainRaw = tokens("bob", "rotated");
+    identityRewritten();
+    vi.spyOn(vscode.window, "showWarningMessage").mockImplementation(
+      (async (_msg: string, _opts: unknown, ...items: string[]) => items.find((i) => i.includes("bob@"))) as never);
+    expect((await switchProfileWithConfirmation("account-1")).ok).toBe(true);
+    // Bob's rotated tokens went to bob's slot; alice's slot is untouched.
+    expect(snapshot("account-2").credsRaw).toBe(tokens("bob", "rotated"));
+    expect(snapshot("account-1").credsRaw).toBe(tokens("alice"));
+    expect(JSON.parse(keychainRaw)).toEqual(JSON.parse(tokens("alice")));
   });
 
   it("does not replace a denied current login or create a switch journal", () => {
@@ -149,6 +183,36 @@ describe("fresh reads under account mutation locks", () => {
     expect(snapshot("account-2")).toEqual(beforeSnapshot);
     expect(fs.existsSync(journal)).toBe(false);
     expect(security.mock.calls.every((call) => call[1][0] === "find-generic-password")).toBe(true);
+  });
+
+  it("never falls back to another Keychain item when the current one exists but cannot be read", () => {
+    seedAccounts();
+    const writes: string[][] = [];
+    security.mockImplementation((_binary: string, args: string[]) => {
+      if (args[0] === "find-generic-password") {
+        if (args[args.indexOf("-s") + 1] === KEYCHAIN_SERVICE) {
+          throw Object.assign(Error("Synthetic denied read"), { status: 51 });
+        }
+        return tokens("alice"); // a legacy item the CLI no longer reads
+      }
+      writes.push(args);
+      return "";
+    });
+    readCredentialsForWrite();
+    expect(readCredentials()).toBeNull();
+    expect(switchProfile("account-1")).toMatchObject({ ok: false, error: "keychain-unavailable" });
+    expect(writes).toEqual([]);
+  });
+
+  it("records the proven owner of the live login and forgets it with its slot", () => {
+    seedAccounts();
+    expect(liveOwnerSlug()).toBe("account-2");
+    expect(switchProfile("account-1").ok).toBe(true);
+    expect(liveOwnerSlug()).toBe("account-1");
+    // The marker holds a slot name only.
+    expect(fs.readFileSync(path.join(fixture.vault, ".live-owner"), "utf8").trim()).toBe("account-1");
+    expect(removeProfile("account-1").ok).toBe(true);
+    expect(liveOwnerSlug()).toBeNull();
   });
 
   it("switches the Keychain login and leaves an unreadable leftover credentials file alone", () => {
@@ -185,6 +249,18 @@ describe("fresh interrupted-switch verification", () => {
     expect(keychainRaw).toBe(tokens("charlie"));
     expect(fs.readFileSync(config, "utf8")).toBe(beforeConfig);
     expect(fs.existsSync(journal)).toBe(false);
+  });
+
+  it("refuses a new switch while a journal is pending and the live login is saved nowhere", () => {
+    leaveCommittedJournal(); readCredentialsForWrite();
+    keychainRaw = tokens("charlie");
+    const before = { a: snapshot("account-1"), b: snapshot("account-2"), config: fs.readFileSync(config, "utf8") };
+    const result = switchProfile("account-2");
+    expect(result.ok).toBe(false);
+    expect(keychainRaw).toBe(tokens("charlie"));
+    expect(snapshot("account-1")).toEqual(before.a);
+    expect(snapshot("account-2")).toEqual(before.b);
+    expect(fs.readFileSync(config, "utf8")).toBe(before.config);
   });
 
   it("keeps the journal on denied reads and resolves it once the Keychain is readable", () => {

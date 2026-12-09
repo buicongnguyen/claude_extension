@@ -307,29 +307,23 @@ function noteKeychainHash(hash: string): void {
 }
 
 function readFromKeychainDarwinStatusUncached(): ReadStatus {
-  let sawTransient = false;
   for (const service of [KEYCHAIN_SERVICE, KEYCHAIN_LEGACY_SERVICE]) {
     const r = runSecurityRead(service);
     if (r.status === "absent") continue;
-    if (r.status !== "ok") {
-      // Locked / denied / unreachable / error — we don't know whether
-      // the user is signed in or not. Surface as transient so the
-      // diagnostics check can render the precise reason; quota/etc
-      // will retry.
-      sawTransient = true;
-      continue;
-    }
+    // From here on this item EXISTS, so it is the one the CLI uses. When it
+    // cannot be read (locked, denied for this item, empty or mid-rewrite),
+    // say "try again" rather than fall through to the legacy item: a switch
+    // pinned to that item would write the target's tokens where the CLI
+    // never looks, leaving ~/.claude.json naming an account that is not the
+    // one signed in, and report success.
+    if (r.status !== "ok") return { state: "transient" };
     const raw = r.stdout;
-    if (!raw.trim()) {
-      sawTransient = true;
-      continue;
-    }
+    if (!raw.trim()) return { state: "transient" };
     let blob: unknown;
     try {
       blob = JSON.parse(raw);
     } catch {
-      sawTransient = true;
-      continue;
+      return { state: "transient" };
     }
     return {
       // An item without a usable token is "not signed in" for display,
@@ -343,7 +337,7 @@ function readFromKeychainDarwinStatusUncached(): ReadStatus {
       },
     };
   }
-  return sawTransient ? { state: "transient" } : { state: "missing" };
+  return { state: "missing" };
 }
 
 function readFromKeychainDarwin(): LiveCredentials | null {

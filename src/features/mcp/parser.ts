@@ -739,7 +739,8 @@ export function setProjectMcpServerDisabled(
       };
     }
   }
-  const read = readJsonObjectForWrite(filePath);
+  // Fork: an empty ~/.claude.json is refused, not answered with `{}`.
+  const read = readJsonObjectForWrite(filePath, { refuseEmpty: filePath === CLAUDE_JSON_FILE });
   if (!read.ok) return { ok: false, error: `${describeReadRefusal(filePath, read)}.` };
   const data = read.data as McpToggleSettingsShape;
 
@@ -927,7 +928,8 @@ function buildServerEntry(input: McpServerInput): Record<string, unknown> {
 function readConfig(
   filePath: string,
 ): { ok: true; raw: string; config: Record<string, unknown> } | { ok: false; error: string } {
-  const read = readJsonObjectForWrite(filePath);
+  // Fork: an empty ~/.claude.json is refused, not answered with `{}`.
+  const read = readJsonObjectForWrite(filePath, { refuseEmpty: filePath === CLAUDE_JSON_FILE });
   if (!read.ok) return { ok: false, error: `${describeReadRefusal(filePath, read)}.` };
   return { ok: true, raw: read.raw ?? "", config: read.data };
 }

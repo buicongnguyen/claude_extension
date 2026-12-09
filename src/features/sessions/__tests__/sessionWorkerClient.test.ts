@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setAccountFocusedMode } from "../../../core/workloadPolicy";
+import { CLAUDE_ENV } from "../../../core/config";
 import { EventEmitter } from "node:events";
 vi.unmock("../sessionWorkerClient");
 const state = vi.hoisted(() => ({ workers: [] as any[] }));
@@ -23,6 +24,8 @@ describe("bounded worker client", () => {
     const work = parseSessionsAsync(); const w = state.workers[0];
     expect(w.file).toMatch(/session-worker\.js$/);
     expect(w.options.resourceLimits.maxOldGenerationSizeMb).toBe(256);
+    // The worker must read the Claude folder the host resolved, not ~/.claude.
+    expect(w.options.workerData).toEqual({ claudeEnv: CLAUDE_ENV });
     w.emit("message", { id: -1, ok: true, data: ["wrong"] });
     reply([]); expect(await work).toEqual([]);
   });

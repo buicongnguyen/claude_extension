@@ -116,7 +116,13 @@ export type ReadRefusalReason =
   /** Has content that does not parse as JSON. */
   | "invalid-json"
   /** Parses, but to an array, a string, a number or null. */
-  | "not-object";
+  | "not-object"
+  /**
+   * Empty and settled, refused because the caller asked (`refuseEmpty`):
+   * ~/.claude.json is never legitimately empty, it holds the account and
+   * every project's state, so a merge writer must not treat it as new.
+   */
+  | "empty";
 
 type JsonReadForWrite =
   | {
@@ -148,7 +154,10 @@ type JsonReadForWrite =
  * - **invalid-json / not-object**: Claude Code skips such a file too, so the
  *   user is likely mid-repair; we cannot merge into it.
  */
-export function readJsonObjectForWrite(filePath: string): JsonReadForWrite {
+export function readJsonObjectForWrite(
+  filePath: string,
+  opts: { refuseEmpty?: boolean } = {},
+): JsonReadForWrite {
   let raw: string;
   try {
     raw = fs.readFileSync(filePath, "utf-8");
@@ -156,7 +165,10 @@ export function readJsonObjectForWrite(filePath: string): JsonReadForWrite {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return { ok: true, data: {}, raw: null };
     return { ok: false, reason: "unreadable", detail: (err as Error).message };
   }
-  if (raw.trim() === "") return emptyFileVerdict(filePath, raw);
+  if (raw.trim() === "") {
+    const verdict = emptyFileVerdict(filePath, raw);
+    return verdict.ok && opts.refuseEmpty ? { ok: false, reason: "empty" } : verdict;
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -205,5 +217,7 @@ export function describeReadRefusal(
       return `${filePath} isn't valid JSON, so it was left untouched. Fix or remove it, then try again`;
     case "not-object":
       return `${filePath} doesn't hold a JSON object, so it was left untouched. Fix or remove it, then try again`;
+    case "empty":
+      return `${filePath} is empty, so it was left untouched. Start Claude Code once so it recreates the file, then try again`;
   }
 }

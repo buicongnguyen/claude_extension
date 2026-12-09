@@ -303,6 +303,10 @@ describe("panel placement", () => {
   });
 
   it("Open Sessions Explorer opens the explorer tab without focusing the sidebar", async () => {
+    vi.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
+      get: (key: string, defaultValue?: unknown) => (key === "accountFocusedMode" ? false : defaultValue),
+      inspect: () => undefined,
+    } as unknown as ReturnType<typeof vscode.workspace.getConfiguration>);
     const open = vi
       .spyOn(ClaudeSessionViewProvider.prototype, "openExplorer")
       .mockImplementation(() => {});
@@ -312,6 +316,17 @@ describe("panel placement", () => {
     runCommand(registerCommandSpy, "claudeManager.openExplorer");
     expect(open).toHaveBeenCalledOnce();
     expect(executeCommandSpy).not.toHaveBeenCalled();
+  });
+
+  it("in account-focused mode, Open Sessions Explorer explains the pause instead of opening an empty tab", async () => {
+    const open = vi
+      .spyOn(ClaudeSessionViewProvider.prototype, "openExplorer")
+      .mockImplementation(() => {});
+    const info = vi.spyOn(vscode.window, "showInformationMessage").mockResolvedValue(undefined as never);
+    const { registerCommandSpy } = await activateWithSpies();
+    runCommand(registerCommandSpy, "claudeManager.openExplorer");
+    expect(open).not.toHaveBeenCalled();
+    expect(info).toHaveBeenCalledWith(expect.stringContaining("account-focused mode"), "Open Setting");
   });
 
   it("falls back to the activity-bar view when no panel is open yet", async () => {

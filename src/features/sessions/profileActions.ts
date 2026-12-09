@@ -1,7 +1,11 @@
 /** Explicit account binding for opaque tokens whose lineage cannot be established locally. */
 import * as vscode from "vscode";
 import { auditAccountEvent } from "../account/accountAudit";
-import { captureProfileUpdate, listProfiles, updateProfile, switchProfile, type ProfileResult, type SavedProfile, type ProfileUpdateApproval } from "../account/profiles";
+import { readCredentials } from "../account/credentials";
+import {
+  captureProfileUpdate, getActiveProfileSlug, listProfiles, liveOwnerSlug, repairLiveIdentity, switchProfile, updateProfile,
+  type ProfileResult, type ProfileUpdateApproval, type SavedProfile,
+} from "../account/profiles";
 
 type ConfirmedProfileResult = ProfileResult<SavedProfile> & { cancelled?: true };
 
@@ -33,7 +37,62 @@ async function runWithConfirmation(
 export function updateProfileWithConfirmation(slug: string): Promise<ConfirmedProfileResult> {
   return runWithConfirmation((approval) => updateProfile(slug, approval), () => slug);
 }
-/** Switching never asks: the engine captures the outgoing login only once its owner is certain. */
+/**
+ * Switch, asking only when the engine cannot prove whose login is live
+ * (`identity-unverified`): the outgoing tokens must be saved to the right
+ * account before they are replaced, and only the user knows which it is.
+ *
+ * Two candidates exist when the last proven owner of the live login (the
+ * recorded owner) differs from the account ~/.claude.json names: either a Claude process
+ * rewrote the file with a stale account (repair it, keep the tokens) or the
+ * user signed in as the other account (save the login there). One
+ * candidate: the usual "same account?" confirmation.
+ */
 export async function switchProfileWithConfirmation(slug: string): Promise<ConfirmedProfileResult> {
+  const first = switchProfile(slug);
+  if (first.ok || first.error !== "identity-unverified") return first;
+  const live = readCredentials();
+  const named = getActiveProfileSlug();
+  if (!live || !named) return first;
+  const owner = liveOwnerSlug();
+  const profiles = listProfiles();
+  const nameOf = (s: string): string => {
+    const p = profiles.find((item) => item.slug === s);
+    return p?.email || p?.label || s;
+  };
+
+  let resolved: ConfirmedProfileResult;
+  if (owner && owner !== named && profiles.some((p) => p.slug === owner)) {
+    auditAccountEvent("identity_confirmation_requested", { stage: "identity_confirmation" });
+    const same = nameOf(owner) === nameOf(named);
+    const repair = `It is ${nameOf(owner)}${same ? ` (${owner})` : ""}`;
+    const relogin = `It is ${nameOf(named)}${same ? ` (${named})` : ""}`;
+    const choice = await vscode.window.showWarningMessage(
+      "Which account is signed in to Claude right now?",
+      {
+        modal: true,
+        detail: `The last login Manager could prove was ${nameOf(owner)}, and the sign-in tokens have changed since, but Claude's settings file now names ${nameOf(named)}. ` +
+          `If you did not sign in again, another Claude window most likely rewrote the file: choose ${nameOf(owner)} and Manager puts the right account name back. ` +
+          `If you signed in as ${nameOf(named)}, choose that, and the login is saved there. No account is switched until this is answered.`,
+      },
+      repair,
+      relogin,
+    );
+    if (choice === repair) {
+      auditAccountEvent("identity_confirmation_accepted", { stage: "identity_confirmation" });
+      resolved = repairLiveIdentity(owner, live.hash);
+    } else if (choice === relogin) {
+      auditAccountEvent("identity_confirmation_accepted", { stage: "identity_confirmation" });
+      const captured = captureProfileUpdate(named);
+      resolved = captured.ok ? updateProfile(named, captured.data) : captured;
+    } else {
+      auditAccountEvent("identity_confirmation_cancelled", { stage: "identity_confirmation", reason: "user_cancelled" });
+      return { ok: false, error: "identity-unverified", cancelled: true, detail: "Cancelled. No account was switched and no saved login was changed." };
+    }
+  } else {
+    resolved = await updateProfileWithConfirmation(named);
+  }
+  if (!resolved.ok) return resolved;
+  // The outgoing login is now saved to the account the user named.
   return switchProfile(slug);
 }

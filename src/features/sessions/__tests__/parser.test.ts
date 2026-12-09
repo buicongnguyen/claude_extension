@@ -82,6 +82,7 @@ import {
   applyLiveState,
 } from "../parser";
 import type { Session } from "../types";
+import { ALL_MODE_MAX_CHARS, ALL_MODE_MAX_MESSAGES, ALL_MODE_SHORT_PREVIEW } from "../detailParser";
 
 describe("parseSessions", () => {
   beforeEach(setup);
@@ -1415,6 +1416,34 @@ describe("parseSessionDetail", () => {
     const last = parseSessionDetail("sess-all", undefined, "last");
     expect(last!.messages).toHaveLength(50);
     expect(last!.messages[0].content).toBe("m10");
+  });
+
+  it("all mode keeps a huge transcript to a bounded total and says so", () => {
+    const now = Date.now();
+    writeHistoryEntry({ display: "big", timestamp: now, project: "/home/u/p", sessionId: "sess-all-big" });
+    const body = "x".repeat(30 * 1024);
+    writeSessionFile("-home-u-p", "sess-all-big", Array.from({ length: 400 }, (_, i) => ({
+      timestamp: new Date(now + i).toISOString(),
+      message: { role: "user", content: `${i}:${body}` },
+    })));
+    const all = parseSessionDetail("sess-all-big", undefined, "all")!;
+    expect(all.messages).toHaveLength(400);
+    expect(all.previewLimited).toBe(true);
+    const chars = all.messages.reduce((n, m) => n + m.content.length, 0);
+    expect(chars).toBeLessThanOrEqual(ALL_MODE_MAX_CHARS + 32 * 1024 + 400 * ALL_MODE_SHORT_PREVIEW);
+    // Early messages keep their full preview, late ones a short one, in order.
+    expect(all.messages[0].content.length).toBeGreaterThan(ALL_MODE_SHORT_PREVIEW);
+    expect(all.messages[399].content).toBe(`399:${body}`.slice(0, ALL_MODE_SHORT_PREVIEW));
+
+    writeHistoryEntry({ display: "many", timestamp: now, project: "/home/u/p", sessionId: "sess-all-many" });
+    writeSessionFile("-home-u-p", "sess-all-many", Array.from({ length: ALL_MODE_MAX_MESSAGES + 5 }, (_, i) => ({
+      timestamp: new Date(now + i).toISOString(),
+      message: { role: "user", content: `m${i}` },
+    })));
+    const many = parseSessionDetail("sess-all-many", undefined, "all")!;
+    expect(many.totalMessages).toBe(ALL_MODE_MAX_MESSAGES + 5);
+    expect(many.messages).toHaveLength(ALL_MODE_MAX_MESSAGES);
+    expect(many.previewLimited).toBe(true);
   });
 
   it("empty/whitespace query reverts to paged mode", () => {

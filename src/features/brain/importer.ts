@@ -147,7 +147,8 @@ function mergeMcpServers(raw: string, summary: ImportSummary): void {
  * `mcpServers` that is not an object is refused too (fork).
  */
 function readLiveClaudeJson(target: string): Record<string, unknown> {
-  const read = readJsonObjectForWrite(target);
+  // Fork: an empty ~/.claude.json is refused, not merged into as `{}`.
+  const read = readJsonObjectForWrite(target, { refuseEmpty: true });
   if (!read.ok) throw new Error(`MCP servers were not merged: ${describeReadRefusal(target, read)}`);
   if (read.data.mcpServers !== undefined && !isRecord(read.data.mcpServers)) {
     throw new Error(`MCP servers were not merged: ${target} has an mcpServers value that isn't an object, so it was left untouched`);

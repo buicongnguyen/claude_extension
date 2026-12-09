@@ -17,7 +17,7 @@ type MainModule = typeof import("./extension");
 
 /** Wire the hand-off around `load`, which requires the main bundle. */
 export function createEntry(load: () => MainModule): {
-  activate(context: vscode.ExtensionContext): void;
+  activate(context: vscode.ExtensionContext): ReturnType<MainModule["activate"]>;
   deactivate(): void;
 } {
   let main: MainModule | undefined;
@@ -25,7 +25,10 @@ export function createEntry(load: () => MainModule): {
     activate(context) {
       publishClaudeEnv(hostClaudeEnv());
       main = load();
-      main.activate(context);
+      // Returned, not dropped: the fork's activate is async (it unlocks the
+      // account vault before registering commands and views). VS Code must
+      // wait for it, or a command run at cold start finds nothing registered.
+      return main.activate(context);
     },
     deactivate() {
       main?.deactivate();

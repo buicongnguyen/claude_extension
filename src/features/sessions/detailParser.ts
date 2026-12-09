@@ -69,6 +69,11 @@ function summariseToolInput(name: string, input: unknown): string {
   return "";
 }
 
+/** "all" view limits: total preview characters, then short previews, then a count cap. */
+export const ALL_MODE_MAX_CHARS = 8 * 1024 * 1024;
+export const ALL_MODE_SHORT_PREVIEW = 1024;
+export const ALL_MODE_MAX_MESSAGES = 5000;
+
 /**
  * Parse a page of messages from a session transcript.
  *
@@ -112,6 +117,7 @@ export function parseSessionDetail(
   const totalUsage = { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
   const MAX_MATCHES = 200;
   const MAX_PREVIEW_CHARS = 32 * 1024;
+  let allModeChars = 0;
 
   for (const entry of entries) {
     if (!entry.message?.role) continue;
@@ -225,8 +231,21 @@ export function parseSessionDetail(
     } else if (mode === "first") {
       if (allMessages.length < DETAIL_PAGE_SIZE) allMessages.push(msg);
     } else if (mode === "all") {
-      // Every message, each still trimmed to the bounded preview above.
-      allMessages.push(msg);
+      // Every message, each still trimmed to the bounded preview above, and
+      // the whole view kept to a total the webview can take: past the
+      // character budget later messages keep a short preview, past the
+      // count cap they are left out (both flagged as previewLimited).
+      if (allMessages.length >= ALL_MODE_MAX_MESSAGES) {
+        previewLimited = true;
+      } else {
+        if (allModeChars >= ALL_MODE_MAX_CHARS) {
+          if (msg.content.length > ALL_MODE_SHORT_PREVIEW || (msg.thinking?.length ?? 0) > ALL_MODE_SHORT_PREVIEW) previewLimited = true;
+          msg.content = msg.content.slice(0, ALL_MODE_SHORT_PREVIEW);
+          if (msg.thinking) msg.thinking = msg.thinking.slice(0, ALL_MODE_SHORT_PREVIEW);
+        }
+        allModeChars += msg.content.length + (msg.thinking?.length ?? 0);
+        allMessages.push(msg);
+      }
     } else {
       allMessages.push(msg);
       if (allMessages.length > DETAIL_PAGE_SIZE) allMessages.shift();
@@ -238,7 +257,7 @@ export function parseSessionDetail(
     previewLimited: previewLimited || totalMatches > MAX_MATCHES, totalToolUses, ...(hasUsage ? { totalUsage } : {}),
   };
 
-  // Default paged view (no query). "all" is unbounded, like a search result:
+  // Default paged view (no query). "all" is bounded above (ALL_MODE_*), and
   // the webview windows what it renders, so the DOM stays bounded either way.
   const page =
     mode === "all"

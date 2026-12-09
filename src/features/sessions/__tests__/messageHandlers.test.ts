@@ -47,12 +47,16 @@ vi.mock("../commands", async () => {
 });
 // Parsing runs in the session worker. Never spawn it here, and never read the
 // developer's real sessions (deleting re-parses the list).
+const workerParse = vi.hoisted(() => ({ fail: null as Error | null }));
 vi.mock("../sessionWorkerClient", async () => {
   const actual =
     await vi.importActual<typeof import("../sessionWorkerClient")>("../sessionWorkerClient");
   return {
     ...actual,
-    parseSessionsAsync: async () => [],
+    parseSessionsAsync: async () => {
+      if (workerParse.fail) throw workerParse.fail;
+      return [];
+    },
     parseSessionDetailAsync: async () => null,
     reparseSessionsBatchAsync: async (ids: string[]) =>
       new Map(ids.map((id) => [id, rename.reparse()])),
@@ -607,6 +611,37 @@ describe("dispatch — renameSession", () => {
 
     expect(target.name).toBe("old");
     expect(tabRenames).toEqual([]);
+  });
+});
+
+describe("dispatch — ready handshake", () => {
+  afterEach(() => {
+    workerParse.fail = null;
+  });
+
+  it("still delivers workspace path, settings and user state when the worker fails", async () => {
+    workerParse.fail = new Error("Conversation loading is busy. Try again shortly.");
+    const kept = session({ id: "kept" });
+    const { ctx, posted } = harness([kept]);
+    const postWorkspacePath = vi.fn();
+    const refreshSettings = vi.fn();
+    const setSessions = vi.fn();
+    Object.assign(ctx, {
+      setSessions,
+      postWorkspacePath,
+      refreshSettings,
+      isIntroRequested: () => false,
+      buildSearchIndex: () => {},
+    });
+
+    await dispatch({ type: "ready" } as WebviewMessage, ctx);
+
+    expect(setSessions).not.toHaveBeenCalled();
+    expect(postWorkspacePath).toHaveBeenCalledWith(true);
+    expect(refreshSettings).toHaveBeenCalled();
+    const types = posted.map((m) => (m as { type: string }).type);
+    expect(types).toEqual(expect.arrayContaining(["sessions", "userState", "terminalSessions", "tempSessions"]));
+    expect(posted).toContainEqual({ type: "error", message: "Conversation loading is busy. Try again shortly." });
   });
 });
 

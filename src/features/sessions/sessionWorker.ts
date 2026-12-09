@@ -1,4 +1,6 @@
 /** Heavy transcript work lives in a separate V8 heap, never the extension host. */
+// First: publishes the host's Claude environment before config.ts computes paths.
+import "./workerClaudeEnv";
 import { parentPort } from "node:worker_threads";
 import { parseSessions, reparseSessionsBatch, getLastParseWarning, clearOrphanCache } from "./historyParser";
 import { parseSessionDetail } from "./detailParser";

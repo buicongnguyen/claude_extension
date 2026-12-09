@@ -500,6 +500,47 @@ export function listProfiles(): SavedProfile[] {
 }
 
 /**
+ * Names the saved account the live login last PROVABLY belonged to: its
+ * tokens matched that slot byte for byte, or were saved into it, switched
+ * to, or confirmed by the user. Holds a slot name only (no tokens, no
+ * email) and is skipped by the listing (a dot name is never a slot).
+ *
+ * Opaque tokens do not say whose they are, so after a refresh the owner is
+ * read from ~/.claude.json, which any Claude process may rewrite with a
+ * stale account. A sync therefore writes on its own only when that file
+ * still names this owner; a disagreement is either a stale writer or a
+ * /login as the other account, which only the user can tell apart.
+ */
+const LIVE_OWNER_FILE = ".live-owner";
+
+/** Slot the live login last provably belonged to, or null when unknown. */
+export function liveOwnerSlug(): string | null {
+  try {
+    const slug = fs.readFileSync(path.join(getProfileDirectory(), LIVE_OWNER_FILE), "utf-8").trim();
+    return /^[a-z0-9_-]+$/.test(slug) ? slug : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Record (or with null, forget) the live login's proven owner. Best effort. */
+function noteLiveOwner(slug: string | null): void {
+  try {
+    const dir = getProfileDirectory();
+    const file = path.join(dir, LIVE_OWNER_FILE);
+    if (slug === null) {
+      fs.rmSync(file, { force: true });
+      return;
+    }
+    if (liveOwnerSlug() === slug) return;
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileAtomic(file, `${slug}\n`);
+  } catch {
+    // Without it an unsure sync asks the user instead; nothing is lost.
+  }
+}
+
+/**
  * Read the live identity, preferring the access-token claims when the
  * token is a JWT (covers the Claude CLI `/login` window where
  * credentials are rewritten before `.claude.json`). Falls back to
@@ -547,9 +588,13 @@ function activeProfileForCredentials(live: LiveCredentials, knownProfiles?: Save
   const liveHash = tokenHash(live.raw);
   const profiles = knownProfiles ?? listProfiles();
 
-  // Pass 1: exact hash match.
+  // Pass 1: exact hash match — the only certain one, so it also records the
+  // live login's owner (the panel calls this on every render).
   for (const p of profiles) {
-    if (p.credentialsHash === liveHash) return p.slug;
+    if (p.credentialsHash === liveHash) {
+      noteLiveOwner(p.slug);
+      return p.slug;
+    }
   }
 
   const liveIdentity = readLiveIdentity(live);
@@ -735,6 +780,7 @@ export function saveProfile(label: string): ProfileResult<SavedProfile> {
     fs.mkdirSync(slotDir, { mode: 0o700 });
     const snapshot: AccountSnapshot = { version: 2, claudeJsonRaw, credsRaw, label: trimmed, savedAt: new Date().toISOString() };
     writeAccountSnapshot(slotDir, snapshot);
+    noteLiveOwner(slug);
     return { ok: true, data: snapshotProfile(slug, snapshot) };
   } catch {
     return {
@@ -765,6 +811,24 @@ function sameTokenLineage(a: string, b: string): boolean {
     const right = JSON.parse(b).claudeAiOauth;
     return ["accessToken", "refreshToken"].some((name) => typeof left?.[name] === "string" && left[name].length > 0 && left[name] === right?.[name]);
   } catch { return false; }
+}
+
+/**
+ * Whether the live tokens provably belong to `slug` without asking:
+ *   - same token lineage as the slot (a token carried over), or
+ *   - the owner is settled (identityVouchesFor) AND either the token names
+ *     its own account (JWT, already checked against the slot) or the slot
+ *     is the live login's recorded owner (LIVE_OWNER_FILE).
+ * A slot that ~/.claude.json alone names is never enough: a stale writer
+ * and a /login as that account look the same on disk.
+ */
+function ownershipProven(slug: string, savedCredsRaw: string, liveCredsRaw: string): boolean {
+  if (sameTokenLineage(savedCredsRaw, liveCredsRaw)) return true;
+  const live = readCredentials();
+  if (!live || live.hash !== hashCredentials(liveCredsRaw)) return false;
+  if (identityVouchesFor(live) !== true) return false;
+  if (extractIdentityFromToken(liveCredsRaw)) return true;
+  return liveOwnerSlug() === slug;
 }
 
 /** Capture the exact state a "Confirm same account" answer will approve. */
@@ -830,11 +894,10 @@ function snapshotIntoSlot(
       if (!sameApproval(approval, approvalFor(slug, pair, saved))) {
         return { ok: false, error: "stale-confirmation", detail: "The account changed while confirmation was open. Nothing was saved; retry after login finishes." };
       }
-    } else if (approval === "confirm-if-unsure" && !sameTokenLineage(saved.credsRaw, credsRaw)) {
-      const live = readCredentials();
-      if (!live || identityVouchesFor(live) !== true) {
-        return { ok: false, error: "identity-unverified", detail: "The login tokens just changed. Confirm the account before replacing its saved login." };
-      }
+    } else if (!ownershipProven(slug, saved.credsRaw, credsRaw)) {
+      // Automatic sync and unconfirmed updates alike: never file tokens under
+      // an account only ~/.claude.json vouches for (see LIVE_OWNER_FILE).
+      return { ok: false, error: "identity-unverified", detail: "The login tokens changed and Manager cannot confirm which saved account they belong to. Confirm the account before replacing its saved login." };
     }
 
     // Never trade a slot's tokens for an older generation of the same login.
@@ -854,6 +917,7 @@ function snapshotIntoSlot(
 
     const next: AccountSnapshot = { version: 2, claudeJsonRaw, credsRaw, label: saved.label, savedAt: new Date().toISOString() };
     writeAccountSnapshot(slotDir, next);
+    noteLiveOwner(slug);
     return { ok: true, data: snapshotProfile(slug, next) };
   } catch (error) {
     auditAccountEvent("snapshot_failed", { stage: "outgoing_snapshot", code: safeAccountErrorCode(error), reason: "backend_failed" });
@@ -875,6 +939,11 @@ export type SyncOutcome =
    * newest tokens exist only in the live credentials.
    */
   | { kind: "failed"; slug: string }
+  /**
+   * ~/.claude.json names `slug`, but nothing proves the live tokens are its
+   * (see ownershipProven). Nothing was written; only the user can decide.
+   */
+  | { kind: "unverified"; slug: string }
   /** Not yet safe to tell whose tokens are live; ask again after `retryInMs`. */
   | { kind: "deferred"; retryInMs: number };
 
@@ -931,7 +1000,10 @@ export function syncActiveProfile(): SyncOutcome {
   const cached = readCredentials();
   if (!cached) return { kind: "none" };
   const exact = profiles.find((p) => p.credentialsHash === tokenHash(cached.raw));
-  if (exact) return { kind: "current", slug: exact.slug };
+  if (exact) {
+    noteLiveOwner(exact.slug);
+    return { kind: "current", slug: exact.slug };
+  }
 
   // About to judge and write: read fresh, and judge the very bytes that get
   // written. A cached read could predate a /login that has since put the
@@ -940,7 +1012,10 @@ export function syncActiveProfile(): SyncOutcome {
   if (fresh.state !== "ok") return { kind: "none" };
   const live = fresh.live;
   const freshExact = profiles.find((p) => p.credentialsHash === tokenHash(live.raw));
-  if (freshExact) return { kind: "current", slug: freshExact.slug };
+  if (freshExact) {
+    noteLiveOwner(freshExact.slug);
+    return { kind: "current", slug: freshExact.slug };
+  }
   const slug = activeProfileForCredentials(live, profiles);
   if (!slug) return { kind: "none" };
   const trust = identityVouchesFor(live);
@@ -951,6 +1026,8 @@ export function syncActiveProfile(): SyncOutcome {
   if (saved.error === "stale-source") return { kind: "current", slug };
   // The tokens moved under us; the next look judges the new ones.
   if (saved.error === "identity-settling") return { kind: "deferred", retryInMs: 1_000 };
+  // Owner not provable: leave the slot alone; the panel offers a review.
+  if (saved.error === "identity-unverified") return { kind: "unverified", slug };
   return { kind: "failed", slug };
 }
 
@@ -1060,11 +1137,25 @@ function swapUnderLocks(slug: string, target: TargetSnapshot): ProfileResult<Acc
   // while it was active stays only in the live credentials, and switching
   // back to it later restores a server-revoked refresh token (401).
   auditAccountEvent("save_current_started", { stage: "outgoing_snapshot" });
-  let outgoing: SyncOutcome = { kind: "none" };
+  let outgoing: SyncOutcome;
   try {
     outgoing = syncActiveProfile();
   } catch (error) {
+    // Fail closed: an unknown outcome may mean the newest tokens are unsaved.
     auditAccountEvent("save_current_failed", { stage: "outgoing_snapshot", code: safeAccountErrorCode(error) });
+    return {
+      ok: false,
+      error: "copy-failed",
+      detail: "The current account's latest login could not be saved, so it was not replaced. No account switch was made. Try again",
+    };
+  }
+  if (outgoing.kind === "unverified") {
+    auditAccountEvent("save_current_failed", { stage: "outgoing_snapshot", code: "identity-unverified", reason: "identity_changed" });
+    return {
+      ok: false,
+      error: "identity-unverified",
+      detail: "The signed-in login changed and Manager cannot confirm which saved account it belongs to. No account switch was made.",
+    };
   }
   if (outgoing.kind === "deferred") {
     // Swapping now would either skip that capture or file these tokens
@@ -1100,6 +1191,19 @@ function swapUnderLocks(slug: string, target: TargetSnapshot): ProfileResult<Acc
       ok: false,
       error: "live-unreadable",
       detail: "Claude Code's credentials are momentarily unreadable. No account switch was made. Try again in a moment",
+    };
+  }
+
+  // A journal left by a switch that died blocks the sync above (the identity
+  // may not match the tokens), so the live login's newest tokens may be in
+  // no slot. Carrying the journal forward is only safe when they are.
+  if (switchInProgress() && credsBefore.state === "ok" &&
+      !listProfiles().some((p) => p.credentialsHash === tokenHash(credsBefore.live.raw))) {
+    auditAccountEvent("switch_preflight_failed", { stage: "preflight", code: "switch-interrupted", reason: "required" });
+    return {
+      ok: false,
+      error: "switch-interrupted",
+      detail: "An earlier account switch was interrupted, and the current login has changes that are not saved yet. Reopen the Manager panel to recover it, then switch. No account switch was made.",
     };
   }
 
@@ -1259,7 +1363,63 @@ function swapUnderLocks(slug: string, target: TargetSnapshot): ProfileResult<Acc
   }
   removeQuietly(SWITCH_JOURNAL);
   auditAccountEvent("apply_completed", { stage: "commit_verify", reason: "committed" });
+  noteLiveOwner(slug);
   return { ok: true, data: snapshot };
+}
+
+/**
+ * The user confirmed the live tokens are `slug`'s although ~/.claude.json
+ * names another account (a stale Claude process rewrote it). Put `slug`'s
+ * identity back beside the live tokens, KEEP those tokens (the slot's may
+ * already be rotated away), and save the pair into `slug`.
+ *
+ * `liveHash` binds the answer to the credentials the user was shown: if
+ * they changed since, nothing is written.
+ */
+export function repairLiveIdentity(slug: string, liveHash: string): ProfileResult<SavedProfile> {
+  const pending = pendingSwitchRefusal();
+  if (pending) return pending;
+  let target: TargetSnapshot;
+  try {
+    target = readTargetSnapshot(slug);
+  } catch {
+    return { ok: false, error: "unreadable-source", detail: TARGET_UNREADABLE };
+  }
+  const locked = withLocks(SWITCH_LOCKS, (): ProfileResult<SavedProfile> => {
+    const creds = readCredentialsForWrite();
+    if (creds.state === "keychain-unavailable") {
+      return { ok: false, error: "keychain-unavailable", detail: KEYCHAIN_UNAVAILABLE_MESSAGE };
+    }
+    if (creds.state !== "ok" || creds.live.hash !== liveHash) {
+      return { ok: false, error: "stale-confirmation", detail: "The login changed while the question was open. Nothing was changed; try again." };
+    }
+    // Never pair the slot with an older generation of its own login.
+    const slotExpiry = accessTokenExpiry(target.snapshot.credsRaw);
+    const liveExpiry = accessTokenExpiry(creds.live.raw);
+    if (slotExpiry && liveExpiry && liveExpiry < slotExpiry) {
+      return { ok: false, error: "stale-source", detail: "The live sign-in is older than the one already saved in this profile. Nothing was changed." };
+    }
+    const config = readLiveConfig();
+    if (!config.ok) return { ok: false, error: "live-unreadable", detail: config.detail };
+    const repaired = serializeConfig(mergeSnapshotIdentity(config.config ?? {}, target.snap));
+    auditAccountEvent("apply_started", { stage: "config_replace" });
+    try {
+      writeFileAtomic(CLAUDE_JSON_FILE, repaired);
+      const next: AccountSnapshot = {
+        version: 2, claudeJsonRaw: repaired, credsRaw: creds.live.raw,
+        label: target.snapshot.label, savedAt: new Date().toISOString(),
+      };
+      writeAccountSnapshot(slotDirectory(slug), next);
+      noteLiveOwner(slug);
+      auditAccountEvent("apply_completed", { stage: "commit_verify", reason: "committed" });
+      return { ok: true, data: snapshotProfile(slug, next) };
+    } catch (err) {
+      auditAccountEvent("apply_failed", { stage: "config_replace", code: safeAccountErrorCode(err), reason: "backend_failed" });
+      return { ok: false, error: "copy-failed", detail: (err as Error).message };
+    }
+  });
+  if (!locked.ok) return { ok: false, error: "locked", detail: describeLockFailure(locked.failure) };
+  return locked.value;
 }
 
 /** A saved slot, decoded and checked, ready to be switched to. */
@@ -1520,6 +1680,7 @@ export function discardInterruptedSwitch(pending: InterruptedSwitch): void {
 export function removeProfile(slug: string): ProfileResult<null> {
   try {
     fs.rmSync(slotDirectory(slug), { recursive: true, force: true });
+    if (liveOwnerSlug() === slug) noteLiveOwner(null);
     return { ok: true, data: null };
   } catch {
     return {

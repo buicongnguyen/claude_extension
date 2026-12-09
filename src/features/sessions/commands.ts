@@ -466,8 +466,12 @@ export async function resumeSession(
   // A window with no folder open is no session's project: resuming in place
   // would leave the user in an empty window, so it opens the project instead.
   // A sibling checkout of the open repository is resumable in its own cwd.
+  // Fork: an explicit terminal resume (Continue task, Resume after account
+  // switch) needs no folder open — its terminal starts in the session's own
+  // folder — and opening a window instead would drop the confirmed request.
+  const explicitTerminal = forceTerminal || submitContinuation || Boolean(terminalLauncher);
   const differentProject =
-    Boolean(cwd && (!ws || normPath(cwd) !== normPath(ws))) && !siblingCheckout;
+    Boolean(cwd && (ws ? normPath(cwd) !== normPath(ws) : !explicitTerminal)) && !siblingCheckout;
 
   // Fork always uses the terminal — no extension equivalent. Resolve
   // the target up-front so we know whether a cross-workspace hop needs

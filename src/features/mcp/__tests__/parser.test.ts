@@ -482,6 +482,20 @@ describe("addMcpServer / updateMcpServer", () => {
       expect(fs.readFileSync(file, "utf-8")).toBe(content);
     });
 
+    it("refuses a long-empty ~/.claude.json instead of writing only mcpServers into it", () => {
+      // Fork: ~/.claude.json holds the account and every project's state,
+      // so a settled empty one is a fault to report, not a new file.
+      const file = path.join(HOME, ".claude.json");
+      fs.mkdirSync(HOME, { recursive: true });
+      fs.writeFileSync(file, "");
+      const old = new Date(Date.now() - 60_000);
+      fs.utimesSync(file, old, old);
+      const res = addMcpServer(input({ name: "new", scope: "global" }), ws);
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain(`${file} is empty`);
+      expect(fs.readFileSync(file, "utf-8")).toBe("");
+    });
+
     it("update refuses too", () => {
       const file = path.join(ws, ".mcp.json");
       const content = '{ "mcpServers": { "srv": { "command": "x" } }, }';

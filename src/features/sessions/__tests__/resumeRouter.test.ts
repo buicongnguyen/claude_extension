@@ -513,6 +513,24 @@ describe("continuation after the same account's usage resets", () => {
     const info = vi.spyOn(vscode.window, "showInformationMessage");
     await continueStoppedTask(sess.id, [sess]); expect(info).toHaveBeenCalled(); expect(sentText).toEqual([]);
   });
+  it("continues in the session's folder when no folder is open, instead of only opening a window", async () => {
+    const sess = makeSession({ entrypoint: "cli" });
+    (vscode.workspace as { workspaceFolders: unknown }).workspaceFolders = [];
+    vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Old session closed — continue" as never);
+    const exec = vi.spyOn(vscode.commands, "executeCommand").mockResolvedValue(undefined as never);
+    await continueStoppedTask(sess.id, [sess]);
+    expect(exec).not.toHaveBeenCalledWith("vscode.openFolder", expect.anything(), expect.anything());
+    expect(sentText).toEqual(['claude --resume sess-1 "Continue the interrupted task from where you stopped. Check existing progress before repeating any actions."']);
+  });
+  it("resumes after an account switch when no folder is open", async () => {
+    const sess = makeSession({ entrypoint: "cli" });
+    (vscode.workspace as { workspaceFolders: unknown }).workspaceFolders = [];
+    vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Old session closed — resume" as never);
+    const exec = vi.spyOn(vscode.commands, "executeCommand").mockResolvedValue(undefined as never);
+    await resumeAfterAccountSwitch(sess.id, [sess]);
+    expect(exec).not.toHaveBeenCalledWith("vscode.openFolder", expect.anything(), expect.anything());
+    expect(sentText).toEqual(["claude --resume sess-1"]);
+  });
   it("coalesces repeated Continue clicks while confirmation is pending", async () => {
     const sess = makeSession(); mockSameWorkspace(sess); mockBranch("main");
     let answer!: (choice: any) => void;

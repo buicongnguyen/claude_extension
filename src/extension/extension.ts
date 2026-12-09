@@ -226,8 +226,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   // The explorer is an editor tab with its own document, so unlike the
   // commands below it needs no sidebar focused first.
+  // Fork: account-focused mode scans no history, so the explorer would open
+  // empty and read as "no sessions"; say why and offer the setting instead.
   context.subscriptions.push(
-    vscode.commands.registerCommand("claudeManager.openExplorer", () => provider.openExplorer()),
+    vscode.commands.registerCommand("claudeManager.openExplorer", async () => {
+      if (!isAccountFocusedMode()) {
+        provider.openExplorer();
+        return;
+      }
+      const settings = "Open Setting";
+      const choice = await vscode.window.showInformationMessage(
+        "Sessions Explorer is paused in account-focused mode, which skips history scanning to keep VS Code light. Turn off Claude Manager › Account Focused Mode and reload the window to use it.",
+        settings,
+      );
+      if (choice === settings) {
+        void vscode.commands.executeCommand("workbench.action.openSettings", "claudeManager.accountFocusedMode");
+      }
+    }),
   );
 
   // Command Palette entry for "Claude Manager: Switch Account". Opens

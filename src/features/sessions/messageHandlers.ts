@@ -373,7 +373,15 @@ async function handleSessionMessage(
     }
 
     case "ready": {
-      ctx.setSessions(await parseSessionsAsync(loadRenames()));
+      // A worker failure (timeout, heap cap, busy queue) must not stop the
+      // handshake: the workspace path, settings and user state below are what
+      // this webview needs to work at all. Keep the last list and say why.
+      let parseError: string | null = null;
+      try {
+        ctx.setSessions(await parseSessionsAsync(loadRenames()));
+      } catch (err) {
+        parseError = err instanceof Error ? err.message : String(err);
+      }
       // `ready` comes from a webview that has never seen the workspace path:
       // a fresh document (Refresh re-mounts it), a Sessions tab whose handler
       // was not registered when an earlier push went out, a new editor tab, or
@@ -385,10 +393,10 @@ async function handleSessionMessage(
       if (ctx.isIntroRequested()) wv.postMessage({ type: "showIntro" });
       wv.postMessage({ type: "sessions", data: groupSessions(ctx.getSessions()), stats: getStats(ctx.getSessions()) });
       postWorktrees(wv, ctx.getSessions());
-          wv.postMessage({ type: "userState", ...loadState() });
+      wv.postMessage({ type: "userState", ...loadState() });
       wv.postMessage({ type: "terminalSessions", ids: ctx.terminals.ids() });
       wv.postMessage({ type: "tempSessions", ids: getTempSessionIds() });
-      const warning = getLastParseWarning();
+      const warning = parseError ?? getLastParseWarning();
       if (warning) wv.postMessage({ type: "error", message: warning });
       // Kick off the full-text index in the background — the webview
       // has its data already, this runs behind the user's first view.

@@ -31,6 +31,16 @@ describe("createEntry", () => {
     expect(activate).toHaveBeenCalledWith(context);
   });
 
+  it("hands VS Code the main bundle's activation promise, so commands exist before it resolves", async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const entry = createEntry(() => ({ activate: () => pending, deactivate: vi.fn() }) as unknown as MainModule);
+    const result = entry.activate({} as vscode.ExtensionContext);
+    expect(result).toBe(pending);
+    finish();
+    await result;
+  });
+
   it("does not load the main bundle until activation", () => {
     const load = vi.fn();
     createEntry(load);

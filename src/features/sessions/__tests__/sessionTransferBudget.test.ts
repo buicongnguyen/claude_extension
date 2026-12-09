@@ -25,17 +25,19 @@ describe("boundSessionsForTransfer", () => {
     }
   });
 
-  it("stays within the budget plus the floors", () => {
+  it.each([300, 5_000])("never exceeds the budget, even with %i sessions", (count) => {
     const budget = 64 * 1024;
-    const all = Array.from({ length: 300 }, (_, i) =>
-      session(`s-${i}`, "h".repeat(30_000), ["p".repeat(3_000), "q".repeat(3_000)]),
+    const all = Array.from({ length: count }, (_, i) =>
+      session(`s-${i}`, `s-${i}\n${"h".repeat(30_000)}`, ["p".repeat(3_000), "q".repeat(3_000)]),
     );
     boundSessionsForTransfer(all, budget);
     const total = all.reduce(
       (n, s) => n + s.searchHaystack.length + s.prompts.reduce((m, p) => m + p.length, 0),
       0,
     );
-    expect(total).toBeLessThanOrEqual(budget + 300 * 2 * 128);
+    expect(total).toBeLessThanOrEqual(budget);
+    // Every session still keeps the start of its haystack.
+    expect(all.every((s) => s.searchHaystack.length > 0)).toBe(true);
   });
 
   it("leaves small sessions untouched and caps each field", () => {

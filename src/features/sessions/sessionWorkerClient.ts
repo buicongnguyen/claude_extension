@@ -1,3 +1,4 @@
+import { CLAUDE_ENV } from "../../core/config";
 import { isAccountFocusedMode } from "../../core/workloadPolicy";
 /** One bounded worker and bounded queue per extension host. Failure never falls back to host parsing. */
 import { Worker } from "node:worker_threads";
@@ -31,6 +32,9 @@ function pump(): void {
   try {
     if (!worker) {
       worker = new Worker(path.join(__dirname, "session-worker.js"), {
+        // The worker computes Claude paths itself; give it the folder the host
+        // resolved (see workerClaudeEnv.ts).
+        workerData: { claudeEnv: CLAUDE_ENV },
         resourceLimits: { maxOldGenerationSizeMb: 256, maxYoungGenerationSizeMb: 16, stackSizeMb: 4 },
       });
       const current = worker;
