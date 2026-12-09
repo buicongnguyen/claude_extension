@@ -160,11 +160,10 @@ export function startQuotaStatusBar(context: vscode.ExtensionContext): void {
         accountUuid = uuid;
         accountSince = Date.now();
       }
-      const status = describeQuotaStatus(
-        readQuota(getWorkspace() || undefined),
-        Date.now(),
-        accountSince,
-      );
+      const result = readQuota(getWorkspace() || undefined);
+      // Fork: the durable record also covers a login made while VS Code was closed.
+      const recorded = result.ok ? Date.parse(result.data.quota.accountSince ?? "") || 0 : 0;
+      const status = describeQuotaStatus(result, Date.now(), Math.max(accountSince, recorded));
       item.text = status.text;
       item.tooltip = status.tooltip;
       const bg = BACKGROUNDS[status.severity];

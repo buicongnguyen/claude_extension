@@ -69,6 +69,15 @@ export interface QuotaViewProps {
   api: AccountApi;
 }
 
+/**
+ * When the signed-in account became live: the switch this panel saw, or
+ * the host's durable record (fork), which also covers a login made while
+ * the panel was closed or VS Code was not running. 0 = unknown.
+ */
+function accountSinceFor(data: QuotaSuccess): number {
+  return Math.max(quotaAccountSince.value, Date.parse(data.quota.accountSince ?? "") || 0);
+}
+
 export function QuotaView({ api }: QuotaViewProps) {
   const collapsed = isSectionCollapsed("quota");
   const status = quotaStatus.value;
@@ -119,8 +128,8 @@ export function QuotaView({ api }: QuotaViewProps) {
   // Suppress the live dot for a capture that predates an account switch — the
   // body shows the "switched account" notice in that case, so a green dot
   // would contradict it.
-  const preSwitch =
-    quotaAccountSince.value > 0 && !!captured && Date.parse(captured) < quotaAccountSince.value;
+  const since = status.kind === "success" ? accountSinceFor(status.data) : 0;
+  const preSwitch = since > 0 && !!captured && Date.parse(captured) < since;
   // Read the shared clock so the dot re-evaluates live (flips to idle when the
   // capture ages out) instead of freezing at its last-render state.
   const fresh = captured && !preSwitch ? quotaFreshness(captured, now.value) : null;
@@ -213,7 +222,7 @@ function QuotaBody({
   // PREVIOUS account's render (it carries no account id). Suppress any
   // capture taken before the switch so we never present another account's
   // numbers as this one's — a fresh render for the new account clears it.
-  const since = quotaAccountSince.value;
+  const since = accountSinceFor(status.data);
   if (since > 0 && Date.parse(status.data.quota.capturedAt) < since) {
     return <QuotaSwitched onRetry={onRefresh} onCheckUsage={onCheckUsage} />;
   }

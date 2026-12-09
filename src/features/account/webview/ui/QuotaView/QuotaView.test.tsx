@@ -250,6 +250,24 @@ describe("QuotaView", () => {
     expect(container.querySelector(".acct-quota-live-dot")).toBeNull();
   });
 
+  it("suppresses a capture older than the host's recorded login, with no switch seen by this panel", () => {
+    // Fork: /login as another account while VS Code was closed. The panel
+    // starts fresh (no switch of its own), but the host recorded when the
+    // live account became live, which is after the cached render.
+    setQuotaSuccess({
+      ...SUCCESS,
+      quota: {
+        ...SUCCESS.quota,
+        capturedAt: new Date(Date.now() - 30 * 60_000).toISOString(),
+        accountSince: new Date(Date.now() - 10 * 60_000).toISOString(),
+      },
+    });
+    quotaAccountSince.value = 0;
+    render(h(QuotaView, { api: stubApi() }));
+    expect(screen.getByText("Switched account")).toBeTruthy();
+    expect(screen.queryByText("5-hour window")).toBeNull();
+  });
+
   it("falls back to the account's last remembered figure after a switch", () => {
     // The live cache belongs to the account we left, so there is nothing
     // current for this one — but we know what it looked like when it was

@@ -36,6 +36,12 @@ export interface QuotaHistoryFile {
   version: 1;
   /** `accountUuid` → last observed quota. */
   accounts: Record<string, ProfileQuota>;
+  /**
+   * Fork: the account last seen signed in and when (epoch ms) it became
+   * live; `since` 0 = unknown (first record). Kept here, not in memory, so
+   * a login made while VS Code was closed is still noticed.
+   */
+  live?: { accountUuid: string; since: number };
 }
 
 /**
@@ -64,7 +70,51 @@ export function readQuotaHistory(): QuotaHistoryFile | null {
   const file = parsed as Partial<QuotaHistoryFile>;
   if (file.version !== 1) return null;
   if (typeof file.accounts !== "object" || file.accounts === null) return null;
-  return { version: 1, accounts: file.accounts };
+  const live = file.live;
+  const validLive = typeof live === "object" && live !== null &&
+    typeof live.accountUuid === "string" && live.accountUuid !== "" &&
+    typeof live.since === "number" && Number.isFinite(live.since);
+  return validLive ? { version: 1, accounts: file.accounts, live } : { version: 1, accounts: file.accounts };
+}
+
+function writeQuotaHistory(history: QuotaHistoryFile): void {
+  try {
+    fs.mkdirSync(path.dirname(QUOTA_HISTORY_FILE), { recursive: true });
+    writeFileAtomic(QUOTA_HISTORY_FILE, JSON.stringify(history));
+  } catch {
+    // A quota memory is a convenience, never a correctness requirement.
+    // A read-only home or a full disk must not break the account switch
+    // the user is in the middle of.
+  }
+}
+
+/**
+ * When the signed-in account became live (epoch ms), or 0 when unknown.
+ *
+ * The statusline cache names no account, so after a login or switch it
+ * keeps showing the previous account's figures until Claude Code renders
+ * again. A capture older than this moment may be the previous login's and
+ * must not be shown or filed as this account's. Recorded on change, so it
+ * also covers a login made in the CLI while VS Code was closed. The first
+ * record ever has nothing to compare against and hides nothing.
+ */
+export function liveAccountSince(): number {
+  const accountUuid = readLiveAccountUuid();
+  if (!accountUuid) return 0;
+  const history = readQuotaHistory();
+  const known = history?.live;
+  if (known && known.accountUuid === accountUuid) return known.since;
+  let since = 0;
+  if (known) {
+    // Changed since the last record: it happened no later than now, and no
+    // earlier than the live login's last write (a file's mtime; a Keychain
+    // change first seen in this session reports 0, so "now" is used).
+    const live = readCredentials();
+    const changed = live ? credentialsChangedAt(live) : 0;
+    since = changed > 0 ? Math.min(changed, Date.now()) : Date.now();
+  }
+  writeQuotaHistory({ ...(history ?? { version: 1 as const, accounts: {} }), live: { accountUuid, since } });
+  return since;
 }
 
 /** Last known quota for one account, or null when we've never seen it. */
@@ -100,6 +150,8 @@ export function rememberActiveQuota(result: QuotaResult): void {
   // also counts as a change; that only delays filing to the next render.
   const live = readCredentials();
   if (!live || capturedMs < credentialsChangedAt(live)) return;
+  // Fork: the same for a login change noticed after a restart.
+  if (capturedMs < liveAccountSince()) return;
 
   const history = readQuotaHistory() ?? { version: 1 as const, accounts: {} };
   const previous = history.accounts[accountUuid];
@@ -124,12 +176,5 @@ export function rememberActiveQuota(result: QuotaResult): void {
     }
   }
 
-  try {
-    fs.mkdirSync(path.dirname(QUOTA_HISTORY_FILE), { recursive: true });
-    writeFileAtomic(QUOTA_HISTORY_FILE, JSON.stringify(history));
-  } catch {
-    // A quota memory is a convenience, never a correctness requirement.
-    // A read-only home or a full disk must not break the account switch
-    // the user is in the middle of.
-  }
+  writeQuotaHistory(history);
 }

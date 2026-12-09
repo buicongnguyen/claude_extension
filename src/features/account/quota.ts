@@ -20,6 +20,7 @@
 import * as fs from "fs";
 import { STATUSLINE_CACHE_FILE } from "../../core/config";
 import { isStatuslineInstalled } from "./statuslineInstall";
+import { liveAccountSince } from "./quotaHistory";
 import { reviveCache } from "./statuslineCore";
 import type {
   ContextTokens,
@@ -67,6 +68,13 @@ export interface QuotaData {
   capturedAt: string;
   /** ISO time we read the cache (local). */
   fetchedAt: string;
+  /**
+   * Fork: ISO time the signed-in account became live, as recorded on this
+   * machine ("" when unknown). Survives reloads and restarts, so a capture
+   * older than this, which may be the previous login's, is never shown as
+   * this account's, even when the login changed while VS Code was closed.
+   */
+  accountSince?: string;
 }
 
 /** Current-session live metrics from the same cache. */
@@ -170,6 +178,16 @@ function isoFromMs(ms: number): string {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : "";
 }
 
+/** liveAccountSince as ISO; "" when unknown or the record cannot be read. */
+function liveAccountSinceIso(): string {
+  try {
+    const since = liveAccountSince();
+    return since > 0 ? isoFromMs(since) : "";
+  } catch {
+    return "";
+  }
+}
+
 /**
  * Read the latest quota + live-session snapshot from the local cache.
  * Distinguishes "tap not installed" from "installed but no render yet"
@@ -211,6 +229,7 @@ export function readQuota(workspacePath?: string): QuotaResult {
         spendLimit: toSpendWindow(cache.rateLimits.spendLimit),
         capturedAt: captured,
         fetchedAt,
+        accountSince: liveAccountSinceIso(),
       },
       live: {
         model: cache.model?.displayName ?? "",

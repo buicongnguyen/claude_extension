@@ -72,7 +72,7 @@ vi.mock("../credentials", () => ({
   credentialsChangedAt: () => login.changedAt,
 }));
 
-import { readProfileQuota, readQuotaHistory, rememberActiveQuota } from "../quotaHistory";
+import { liveAccountSince, readProfileQuota, readQuotaHistory, rememberActiveQuota } from "../quotaHistory";
 import { QUOTA_HISTORY_FILE } from "../../../core/config";
 
 const HOUR = 60 * 60_000;
@@ -130,6 +130,7 @@ describe("rememberActiveQuota", () => {
   it("keeps each account's figures apart", () => {
     rememberActiveQuota(reading("2026-09-14T10:00:00.000Z", 62));
     identity.uuid = "acct-b";
+    login.changedAt = Date.parse("2026-09-14T10:30:00.000Z");
     rememberActiveQuota(reading("2026-09-14T11:00:00.000Z", 9));
 
     expect(readProfileQuota("acct-a")?.sevenDayPercent).toBe(62);
@@ -193,6 +194,7 @@ describe("rememberActiveQuota", () => {
   it("evicts the oldest account once the file is full", () => {
     for (let i = 0; i < 21; i++) {
       identity.uuid = `acct-${i}`;
+      login.changedAt = Date.UTC(2026, 8, 1, i) - 60_000; // signed in just before
       // Ascending captures: acct-0 is the oldest and goes first.
       rememberActiveQuota(reading(new Date(Date.UTC(2026, 8, 1, i)).toISOString()));
     }
@@ -209,6 +211,57 @@ describe("rememberActiveQuota", () => {
     });
     expect(() => rememberActiveQuota(reading("2026-09-14T10:00:00.000Z"))).not.toThrow();
     spy.mockRestore();
+  });
+});
+
+describe("liveAccountSince (fork: login changes noticed after a restart)", () => {
+  it("hides nothing on the first record, and stays put while the account is unchanged", () => {
+    expect(liveAccountSince()).toBe(0);
+    const writes = vfs.writes;
+    expect(liveAccountSince()).toBe(0);
+    expect(vfs.writes).toBe(writes);
+  });
+
+  it("dates a change to the login's own write, read back from the file", () => {
+    liveAccountSince();
+    identity.uuid = "acct-b";
+    login.changedAt = Date.parse("2026-09-14T10:30:00.000Z");
+    expect(liveAccountSince()).toBe(login.changedAt);
+    // Kept in the file, so a later read (a restart) gets the same answer.
+    expect(readQuotaHistory()?.live).toEqual({ accountUuid: "acct-b", since: login.changedAt });
+    login.changedAt = 0;
+    expect(liveAccountSince()).toBe(Date.parse("2026-09-14T10:30:00.000Z"));
+  });
+
+  it("uses the time it noticed when the login's write time is unknown", () => {
+    liveAccountSince();
+    identity.uuid = "acct-b";
+    const before = Date.now();
+    const since = liveAccountSince();
+    expect(since).toBeGreaterThanOrEqual(before);
+    expect(since).toBeLessThanOrEqual(Date.now());
+  });
+
+  it("never files the previous login's render after a CLI login made while VS Code was closed", () => {
+    rememberActiveQuota(reading("2026-09-14T10:00:00.000Z", 62));
+    // VS Code closed; /login as B at 10:30; B's credentials were written
+    // then, but no B render yet: the cache still holds A's 10:00 figures.
+    identity.uuid = "acct-b";
+    login.changedAt = Date.parse("2026-09-14T10:30:00.000Z");
+    rememberActiveQuota(reading("2026-09-14T10:00:00.000Z", 62));
+    expect(readProfileQuota("acct-b")).toBeNull();
+    rememberActiveQuota(reading("2026-09-14T10:45:00.000Z", 9));
+    expect(readProfileQuota("acct-b")?.sevenDayPercent).toBe(9);
+    expect(readProfileQuota("acct-a")?.sevenDayPercent).toBe(62);
+  });
+
+  it("keeps the record when per-account figures are written", () => {
+    liveAccountSince();
+    identity.uuid = "acct-b";
+    login.changedAt = Date.parse("2026-09-14T10:30:00.000Z");
+    liveAccountSince();
+    rememberActiveQuota(reading("2026-09-14T11:00:00.000Z", 9));
+    expect(readQuotaHistory()?.live?.accountUuid).toBe("acct-b");
   });
 });
 
