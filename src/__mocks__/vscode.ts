@@ -123,6 +123,95 @@ export function _resetListeners(): void {
   _configChangeListeners.length = 0;
   _extensionChangeListeners.length = 0;
   _shellIntegrationChangeListeners.length = 0;
+  _shellExecStartListeners.length = 0;
+  _shellExecEndListeners.length = 0;
+  _webviewPanels.length = 0;
+}
+
+/** A `vscode.WebviewPanel` stand-in, with helpers to drive its events. */
+export interface MockWebviewPanel {
+  viewType: string;
+  title: string;
+  column: unknown;
+  options: unknown;
+  iconPath: unknown;
+  visible: boolean;
+  revealed: number;
+  webview: {
+    html: string;
+    posted: unknown[];
+    postMessage: (msg: unknown) => Promise<boolean>;
+    onDidReceiveMessage: (cb: (msg: unknown) => void) => { dispose: () => void };
+    asWebviewUri: (uri: unknown) => unknown;
+    cspSource: string;
+  };
+  reveal: () => void;
+  onDidChangeViewState: (cb: () => void) => { dispose: () => void };
+  onDidDispose: (cb: () => void) => { dispose: () => void };
+  /** Deliver a message as if the panel's webview had posted it. */
+  _receive: (msg: unknown) => void;
+  _setVisible: (visible: boolean) => void;
+  _dispose: () => void;
+}
+
+/** Every panel `window.createWebviewPanel` has made since the last reset. */
+export const _webviewPanels: MockWebviewPanel[] = [];
+
+function createMockWebviewPanel(
+  viewType: string,
+  title: string,
+  column: unknown,
+  options: unknown,
+): MockWebviewPanel {
+  const onMessage: Array<(msg: unknown) => void> = [];
+  const onViewState: Array<() => void> = [];
+  const onDispose: Array<() => void> = [];
+  const panel: MockWebviewPanel = {
+    viewType,
+    title,
+    column,
+    options,
+    iconPath: undefined,
+    visible: true,
+    revealed: 0,
+    webview: {
+      html: "",
+      posted: [],
+      postMessage: async (msg: unknown) => {
+        panel.webview.posted.push(msg);
+        return true;
+      },
+      onDidReceiveMessage: (cb) => {
+        onMessage.push(cb);
+        return { dispose: () => {} };
+      },
+      asWebviewUri: (uri: unknown) => uri,
+      cspSource: "vscode-resource://panel",
+    },
+    reveal: () => {
+      panel.revealed++;
+    },
+    onDidChangeViewState: (cb) => {
+      onViewState.push(cb);
+      return { dispose: () => {} };
+    },
+    onDidDispose: (cb) => {
+      onDispose.push(cb);
+      return { dispose: () => {} };
+    },
+    _receive: (msg) => {
+      for (const cb of onMessage) cb(msg);
+    },
+    _setVisible: (visible) => {
+      panel.visible = visible;
+      for (const cb of onViewState) cb();
+    },
+    _dispose: () => {
+      for (const cb of onDispose) cb();
+    },
+  };
+  _webviewPanels.push(panel);
+  return panel;
 }
 
 export class RelativePattern {
@@ -141,6 +230,8 @@ export interface MockTerminal {
   show: () => void;
   dispose: () => void;
   createOptions?: Record<string, unknown>;
+  /** What `vscode.Terminal.creationOptions` reports: the options it was created with. */
+  creationOptions?: Record<string, unknown>;
   /** Absent until shell integration activates, matching the real API — see
    *  runInTerminal in extension/terminal.ts, the one consumer of this. */
   shellIntegration?: unknown;
@@ -161,6 +252,12 @@ const _shellExecStartListeners: Array<(e: { terminal: unknown }) => void> = [];
 
 export function _fireShellExecutionStart(terminal: unknown): void {
   for (const l of _shellExecStartListeners) l({ terminal });
+}
+
+const _shellExecEndListeners: Array<(e: { terminal: unknown }) => void> = [];
+
+export function _fireShellExecutionEnd(terminal: unknown): void {
+  for (const l of _shellExecEndListeners) l({ terminal });
 }
 
 const _shellIntegrationChangeListeners: Array<(e: { terminal: unknown }) => void> = [];
@@ -192,6 +289,7 @@ export const window = {
         this.exitStatus = { code: 0 };
       },
       createOptions: options,
+      creationOptions: options,
     };
     window.terminals.push(t);
     return t;
@@ -210,6 +308,17 @@ export const window = {
       dispose: () => {
         const idx = _shellExecStartListeners.indexOf(listener);
         if (idx >= 0) _shellExecStartListeners.splice(idx, 1);
+      },
+    };
+  },
+  onDidEndTerminalShellExecution: (
+    listener: (e: { terminal: unknown }) => void,
+  ): MockDisposable => {
+    _shellExecEndListeners.push(listener);
+    return {
+      dispose: () => {
+        const idx = _shellExecEndListeners.indexOf(listener);
+        if (idx >= 0) _shellExecEndListeners.splice(idx, 1);
       },
     };
   },
@@ -241,6 +350,13 @@ export const window = {
   showOpenDialog: async (_options?: unknown): Promise<unknown> => undefined,
   showSaveDialog: async (_options?: unknown): Promise<unknown> => undefined,
   showQuickPick: async (_items: unknown, _options?: unknown): Promise<unknown> => undefined,
+  /** Runs the task at once; the progress UI itself has nothing to test here. */
+  withProgress: async <T>(
+    _options: unknown,
+    task: (progress: { report: (value: unknown) => void }) => Promise<T>,
+  ): Promise<T> => task({ report: () => {} }),
+  createWebviewPanel: (viewType: string, title: string, column: unknown, options?: unknown) =>
+    createMockWebviewPanel(viewType, title, column, options),
   createOutputChannel: (_name: string) => ({
     appendLine: (_value: string) => {},
     show: () => {},
@@ -276,6 +392,10 @@ export const QuickPickItemKind = {
   Separator: -1,
   Default: 0,
 } as const;
+
+export class ThemeColor {
+  constructor(public id: string) {}
+}
 
 export enum StatusBarAlignment {
   Left = 1,
@@ -352,6 +472,10 @@ export const env = {
   // "windsurf", "vscode-insiders"). Tests spy/override to assert deep
   // links follow the host scheme rather than hardcoding "vscode://".
   uriScheme: "vscode",
+  /** The default terminal shell; tests override it per platform. */
+  shell: "/bin/zsh",
+  /** Set when VS Code runs against a remote (SSH, WSL, container). */
+  remoteName: undefined as string | undefined,
   openExternal: async (_uri: unknown) => true,
   clipboard: {
     writeText: async (_value: string) => {},

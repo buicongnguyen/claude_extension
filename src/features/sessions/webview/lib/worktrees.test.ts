@@ -4,6 +4,7 @@ import {
   buildWorktreeOptions,
   currentRepoRoot,
   hasWorktrees,
+  isOtherProject,
   isSameRepo,
   matchesWorktreeFilter,
   pathTail,
@@ -42,7 +43,6 @@ function ref(over: Partial<WorktreeRef> = {}): WorktreeRef {
   };
 }
 
-const NONE = new Set<string>();
 
 describe("pathTail", () => {
   it("returns the last segment, tolerating trailing slashes and back-slashes", () => {
@@ -81,6 +81,30 @@ describe("isSameRepo", () => {
   });
 });
 
+describe("isOtherProject", () => {
+  const ws = { currentProject: "proj", repoRoot: null, worktrees: {}, workspaceResolved: true };
+
+  it("compares the session's project with the workspace's", () => {
+    expect(isOtherProject(session({ id: "a" }), ws)).toBe(false);
+    expect(isOtherProject(session({ id: "a", projectKey: "elsewhere" }), ws)).toBe(true);
+  });
+
+  it("treats a sibling worktree of the current repo as the same project", () => {
+    const s = session({ id: "a", projectKey: "feat" });
+    expect(isOtherProject(s, { ...ws, repoRoot: "/repo", worktrees: { a: ref() } })).toBe(false);
+  });
+
+  it("treats every session as another project's when no folder is open", () => {
+    const empty = { ...ws, currentProject: "" };
+    expect(isOtherProject(session({ id: "a" }), empty)).toBe(true);
+  });
+
+  it("treats nothing as another project's before the workspace is known", () => {
+    const unknown = { ...ws, currentProject: "", workspaceResolved: false };
+    expect(isOtherProject(session({ id: "a" }), unknown)).toBe(false);
+  });
+});
+
 describe("projectGroupValue", () => {
   it("uses repoRoot for worktree sessions and the project name otherwise", () => {
     const wt: WorktreeMap = { a: ref({ repoRoot: "/repo" }) };
@@ -109,15 +133,12 @@ describe("matchesWorktreeFilter", () => {
 
 describe("hasWorktrees", () => {
   it("is true when a claude or user worktree session exists", () => {
-    expect(hasWorktrees([session({ id: "c" })], NONE, { c: ref({ kind: "claude" }) })).toBe(true);
-    expect(hasWorktrees([session({ id: "u" })], NONE, { u: ref({ kind: "user" }) })).toBe(true);
+    expect(hasWorktrees([session({ id: "c" })], { c: ref({ kind: "claude" }) })).toBe(true);
+    expect(hasWorktrees([session({ id: "u" })], { u: ref({ kind: "user" }) })).toBe(true);
   });
-  it("is false for only-main or no worktrees, and ignores deleted", () => {
-    expect(hasWorktrees([session({ id: "m" })], NONE, { m: ref({ kind: "main" }) })).toBe(false);
-    expect(hasWorktrees([session({ id: "p" })], NONE, {})).toBe(false);
-    expect(hasWorktrees([session({ id: "c" })], new Set(["c"]), { c: ref({ kind: "claude" }) })).toBe(
-      false,
-    );
+  it("is false for only-main or no worktrees", () => {
+    expect(hasWorktrees([session({ id: "m" })], { m: ref({ kind: "main" }) })).toBe(false);
+    expect(hasWorktrees([session({ id: "p" })], {})).toBe(false);
   });
 });
 
@@ -148,7 +169,7 @@ describe("buildWorktreeOptions", () => {
 
   it("counts only sessions the caller's scope admits", () => {
     // The caller passes every other active filter as a predicate, so a
-    // deleted (or date-excluded, or branch-excluded) session is never counted.
+    // date-excluded (or branch-excluded) session is never counted.
     const sessions = [session({ id: "c1" }), session({ id: "c2" })];
     const wt: WorktreeMap = { c1: ref({ kind: "claude" }), c2: ref({ kind: "claude" }) };
     const opts = buildWorktreeOptions(sessions, wt, (s) => s.id !== "c2");

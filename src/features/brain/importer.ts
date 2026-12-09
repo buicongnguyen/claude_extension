@@ -8,16 +8,19 @@
  * back into the live `~/.claude.json` (not into a standalone file) so
  * the surrounding oauthAccount + userID + projects blocks survive.
  * Incoming entries replace same-named existing entries.
+ *
+ * When ~/.claude.json exists but can't be merged into safely (or its lock
+ * can't be taken) the MCP entry is skipped with the reason as a warning,
+ * and the rest of the archive still imports.
  */
 import * as fs from "fs";
 import * as path from "path";
-import * as os from "os";
-import { CLAUDE_DIR } from "../../core/config";
+import { CLAUDE_DIR, CLAUDE_JSON_FILE } from "../../core/config";
+import { describeReadRefusal, readJsonObjectForWrite, writeFileAtomic } from "../../core/atomicWrite";
+import { withLocks, CONFIG_LOCK } from "../../core/claudeLocks";
 import { readZip, type ZipEntry } from "./zip";
 import type { BrainManifest } from "./exporter";
-import { resolveBrainPath, resolveUnlinkedPath } from "./surfaces";
-import { writeFileAtomic } from "../../core/atomicWrite";
-import { CONFIG_LOCK, withLocks, describeLockFailure } from "../account/claudeLocks";
+import { resolveBrainPath } from "./surfaces";
 
 export interface ImportSummary {
   /** Files written to a path that didn't exist before. */
@@ -61,6 +64,8 @@ function writeFileReplacing(
     } catch {
       // unreadable — fall through and overwrite
     }
+    // Replacing a file Claude Code may read at any moment (settings.json,
+    // agents, skills): atomic, so it never sees a half-written one.
     writeFileAtomic(absPath, data);
     summary.overwritten.push(absPath);
     return;
@@ -73,22 +78,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-/** Missing config is safe to create; every unreadable or malformed existing file is preserved. */
-function readLiveConfig(target: string): Record<string, unknown> {
-  let raw: string;
-  try {
-    raw = fs.readFileSync(target, "utf-8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
-    throw new Error(`${target} could not be read, so it was left untouched.`);
-  }
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (isRecord(parsed) && (parsed.mcpServers === undefined || isRecord(parsed.mcpServers))) return parsed;
-  } catch { /* report the same refusal for any invalid existing config */ }
-  throw new Error(`${target} isn't a valid config object, so it was left untouched. Fix or restore it before importing.`);
-}
-
 function incomingMcpServers(raw: string): Record<string, unknown> | null {
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -96,23 +85,74 @@ function incomingMcpServers(raw: string): Record<string, unknown> | null {
   } catch { return null; }
 }
 
-/** Hold Claude's config lock across the complete read-modify-write, preserving account changes. */
+/**
+ * The live ~/.claude.json, or null when it or its directory is a link or
+ * junction (fork: a brain import never writes through a linked config
+ * path). Anything else wrong with the file (a directory in its place, a
+ * read error) is left for readJsonObjectForWrite to report.
+ */
+function unlinkedClaudeJson(): string | null {
+  for (const p of [path.dirname(CLAUDE_JSON_FILE), CLAUDE_JSON_FILE]) {
+    try {
+      if (fs.lstatSync(p).isSymbolicLink()) return null;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") return null;
+    }
+  }
+  return CLAUDE_JSON_FILE;
+}
+
+/**
+ * Merge incoming mcpServers entries into ~/.claude.json, replacing
+ * same-named entries. Throws, leaving the file untouched, when it can't
+ * be merged into safely.
+ */
 function mergeMcpServers(raw: string, summary: ImportSummary): void {
-  const incoming = incomingMcpServers(raw);
-  if (!incoming) {
+  const servers = incomingMcpServers(raw);
+  if (!servers) {
     summary.skipped.push("mcpServers (unparseable)");
     return;
   }
-  if (Object.keys(incoming).length === 0) return;
-  const result = withLocks([CONFIG_LOCK], () => {
-    const target = resolveUnlinkedPath(os.homedir(), ".claude.json");
-    if (!target) throw new Error("Claude config has a linked or invalid path and was left untouched.");
-    const live = readLiveConfig(target);
-    live.mcpServers = { ...(live.mcpServers as Record<string, unknown> | undefined), ...incoming };
+  if (Object.keys(servers).length === 0) return;
+
+  const target = unlinkedClaudeJson();
+  if (!target) {
+    throw new Error(`MCP servers were not merged: ${CLAUDE_JSON_FILE} has a linked or invalid path, so it was left untouched`);
+  }
+  // ~/.claude.json also holds oauthAccount, per-project trust + MCP
+  // approvals and onboarding state, and Claude Code rewrites it whole under
+  // this lock. Holding it orders our read-modify-write against theirs (and
+  // against this extension's own account switches).
+  const locked = withLocks([CONFIG_LOCK], () => {
+    const live = readLiveClaudeJson(target);
+    const merged: Record<string, unknown> = { ...((live.mcpServers as Record<string, unknown> | undefined) ?? {}) };
+    for (const [name, cfg] of Object.entries(servers)) merged[name] = cfg;
+    live.mcpServers = merged;
     writeFileAtomic(target, JSON.stringify(live, null, 2));
-    summary.mergedMcpServers.push(...Object.keys(incoming));
   });
-  if (!result.ok) throw new Error(describeLockFailure(result.failure));
+  if (!locked.ok) {
+    throw new Error(
+      `MCP servers were not merged: ${target} is locked by Claude Code. Try the import again in a moment`,
+    );
+  }
+  summary.mergedMcpServers.push(...Object.keys(servers));
+}
+
+/**
+ * Read ~/.claude.json for a merge, under the shared refusal rule
+ * (readJsonObjectForWrite). A refused file — emptied by a rewrite in
+ * progress, unreadable, or corrupt — throws: merging into `{}` and writing
+ * it back would wipe the account, every project's trust and MCP approvals,
+ * and onboarding state, keeping nothing but `mcpServers`. A live
+ * `mcpServers` that is not an object is refused too (fork).
+ */
+function readLiveClaudeJson(target: string): Record<string, unknown> {
+  const read = readJsonObjectForWrite(target);
+  if (!read.ok) throw new Error(`MCP servers were not merged: ${describeReadRefusal(target, read)}`);
+  if (read.data.mcpServers !== undefined && !isRecord(read.data.mcpServers)) {
+    throw new Error(`MCP servers were not merged: ${target} has an mcpServers value that isn't an object, so it was left untouched`);
+  }
+  return read.data;
 }
 
 export function importBrain(
@@ -160,7 +200,15 @@ export function importBrain(
       // Special-case mcpServers.json — merge instead of overwriting
       // the live ~/.claude.json contents.
       if (relative === "mcpServers.json") {
-        mergeMcpServers(entry.data.toString("utf-8"), summary);
+        // A refusal must not abort the loop: files already written would
+        // stay written, the rest of the archive would be dropped, and the
+        // summary of what did land would be lost with the exception.
+        try {
+          mergeMcpServers(entry.data.toString("utf-8"), summary);
+        } catch (err) {
+          summary.skipped.push(entry.path);
+          summary.warnings.push((err as Error).message);
+        }
         continue;
       }
       const abs = resolveBrainPath("global", CLAUDE_DIR, relative);
@@ -277,12 +325,15 @@ export function previewConflicts(
     if (!pickSections.includes(section)) continue;
 
     if (section === "global" && relative === "mcpServers.json") {
+      // Preview only: a config that can't be merged into is reported as a
+      // warning by the import itself, so it lists no replacements here.
       const incoming = incomingMcpServers(entry.data.toString("utf-8"));
       if (!incoming || Object.keys(incoming).length === 0) continue;
-      const target = resolveUnlinkedPath(os.homedir(), ".claude.json");
-      if (!target) throw new Error("Claude config has a linked or invalid path and was left untouched.");
-      const live = readLiveConfig(target);
-      const existing = (live.mcpServers as Record<string, unknown> | undefined) ?? {};
+      const target = unlinkedClaudeJson();
+      if (!target) continue;
+      const read = readJsonObjectForWrite(target);
+      if (!read.ok || !isRecord(read.data.mcpServers)) continue;
+      const existing = read.data.mcpServers;
       for (const name of Object.keys(incoming)) {
         if (Object.hasOwn(existing, name)) mcpReplacements.push(name);
       }

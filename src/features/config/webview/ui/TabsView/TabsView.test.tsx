@@ -2,10 +2,13 @@
 import { fireEvent, render } from "@testing-library/preact";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  _resetIntro,
   _resetSections,
   hiddenTabsPref,
+  introVisible,
   TABS,
   tabOrderPref,
+  toggleSection,
 } from "../../../../../webview/shared/model";
 import { createConfigApi } from "../../api";
 import { TabsView } from "./TabsView";
@@ -31,6 +34,8 @@ beforeEach(() => {
   hiddenTabsPref.value = [];
   tabOrderPref.value = [];
   _resetSections();
+  // The section starts folded; open it so the rows are there to test.
+  toggleSection("config:tabs");
 });
 
 afterEach(() => {
@@ -178,5 +183,14 @@ describe("TabsView", () => {
 
     fireEvent.click(header);
     expect(container.querySelector(".cfg-tabs-list")).toBeTruthy();
+  });
+
+  it("replays the welcome tour from the section that arranges the tabs it explains", () => {
+    _resetIntro();
+    const { api } = setup();
+    const { getByText } = render(<TabsView api={api} />);
+    fireEvent.click(getByText("Show welcome tour"));
+    expect(introVisible.value).toBe(true);
+    _resetIntro();
   });
 });

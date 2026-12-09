@@ -7,7 +7,7 @@ export type { Message } from "./messages";
 
 const scope = v.picklist(["global", "project", "local"]);
 const permList = v.picklist(["allow", "deny"]);
-const detailMode = v.picklist(["first", "last"]);
+const detailMode = v.picklist(["first", "last", "all"]);
 
 const ready = v.object({ type: v.literal("ready") });
 const markDemoSeen = v.object({ type: v.literal("markDemoSeen") });
@@ -40,6 +40,7 @@ const getSessionDetail = v.object({
 });
 const pinSession = v.object({ type: v.literal("pinSession"), sessionId: v.string() });
 const unpinSession = v.object({ type: v.literal("unpinSession"), sessionId: v.string() });
+const openSessionPanel = v.object({ type: v.literal("openSessionPanel"), sessionId: v.string() });
 const getPromptHistory = v.object({ type: v.literal("getPromptHistory") });
 const copyPrompt = v.object({ type: v.literal("copyPrompt"), text: v.string() });
 const openPromptSession = v.object({
@@ -69,6 +70,11 @@ const setPluginEnabled = v.object({
   enabled: v.boolean(),
   scope: pluginScope,
 });
+const installPlugin = v.object({
+  type: v.literal("installPlugin"),
+  id: v.string(),
+  scope: v.picklist(["user", "project", "local"]),
+});
 const getMemories = v.object({ type: v.literal("getMemories") });
 const openMemory = v.object({
   type: v.literal("openMemory"),
@@ -94,6 +100,22 @@ const archiveSessions = v.object({
   type: v.literal("archiveSessions"),
   sessionIds: v.array(v.string()),
 });
+const moveToFolder = v.object({
+  type: v.literal("moveToFolder"),
+  sessionIds: v.array(v.string()),
+});
+const fileSessions = v.object({
+  type: v.literal("fileSessions"),
+  sessionIds: v.array(v.string()),
+  folder: v.string(),
+});
+const createFolder = v.object({
+  type: v.literal("createFolder"),
+  sessionIds: v.optional(v.array(v.string())),
+});
+const openExplorer = v.object({ type: v.literal("openExplorer") });
+const renameFolder = v.object({ type: v.literal("renameFolder"), folder: v.string() });
+const removeFolder = v.object({ type: v.literal("removeFolder"), folder: v.string() });
 const confirmDelete = v.object({
   type: v.literal("confirmDelete"),
   sessionId: v.string(),
@@ -267,6 +289,7 @@ const webviewError = v.object({
 });
 const reportIssue = v.object({ type: v.literal("reportIssue") });
 const ping = v.object({ type: v.literal("ping"), id: v.number() });
+const showIntro = v.object({ type: v.literal("showIntro") });
 const pong = v.object({
   type: v.literal("pong"),
   id: v.number(),
@@ -310,9 +333,10 @@ const sessions = v.object({
 const userState = v.object({
   type: v.literal("userState"),
   pinned: v.optional(v.array(v.string())),
-  deleted: v.optional(v.array(v.string())),
   renames: v.optional(v.record(v.string(), v.string())),
   archived: v.optional(v.array(v.string())),
+  folders: v.optional(v.record(v.string(), v.string())),
+  folderNames: v.optional(v.array(v.string())),
 });
 const navigateList = v.object({ type: v.literal("navigateList") });
 const skills = v.object({ type: v.literal("skills"), data: v.unknown() });
@@ -328,8 +352,6 @@ const errorMsg = v.object({ type: v.literal("error"), message: v.string() });
 // Host acknowledgement that a webview-originated message finished dispatch.
 // Drives the shared busy indicator: every request gets exactly one ack.
 const ack = v.object({ type: v.literal("ack") });
-const reloadComplete = v.object({ type: v.literal("reloadComplete") });
-const projects = v.object({ type: v.literal("projects"), data: v.array(v.string()) });
 const accountData = v.object({ type: v.literal("accountData"), data: v.unknown() });
 const commands = v.object({ type: v.literal("commands"), data: v.unknown() });
 const parseErrors = v.optional(v.array(v.string()));
@@ -339,30 +361,19 @@ const mcpServers = v.object({
   data: v.unknown(),
   errors: parseErrors,
 });
-const agents = v.object({ type: v.literal("agents"), data: v.unknown(), errors: parseErrors });
+const agents = v.object({
+  type: v.literal("agents"),
+  data: v.unknown(),
+  errors: parseErrors,
+  noProjectScope: v.optional(v.string()),
+});
 const quotaData = v.object({ type: v.literal("quotaData"), result: v.unknown() });
 
 // === SESSIONS MESSAGES ===
 // Inbound session messages, paired 1:1 with the SESSIONS MESSAGES block in
 // messages.ts.
-const search = v.object({ type: v.literal("search"), query: v.string() });
-const filter = v.object({
-  type: v.literal("filter"),
-  project: v.optional(v.string()),
-  branch: v.optional(v.string()),
-  dateRange: v.optional(v.tuple([v.number(), v.number()])),
-});
-const deleteSession = v.object({ type: v.literal("deleteSession"), sessionId: v.string() });
 const copyMarkdown = v.object({ type: v.literal("copyMarkdown"), sessionId: v.string() });
 const openFile = v.object({ type: v.literal("openFile"), path: v.string() });
-const sessionsDelta = v.object({
-  type: v.literal("sessions.delta"),
-  payload: v.object({
-    added: v.optional(v.array(v.unknown())),
-    updated: v.optional(v.array(v.unknown())),
-    removed: v.optional(v.array(v.string())),
-  }),
-});
 const terminalSessions = v.object({
   type: v.literal("terminalSessions"),
   ids: v.array(v.string()),
@@ -464,6 +475,7 @@ export const messageSchema = v.variant("type", [
   getSessionDetail,
   pinSession,
   unpinSession,
+  openSessionPanel,
   getPromptHistory,
   copyPrompt,
   openPromptSession,
@@ -472,6 +484,7 @@ export const messageSchema = v.variant("type", [
   openPluginSettings,
   copyPluginId,
   setPluginEnabled,
+  installPlugin,
   getMemories,
   openMemory,
   revealMemory,
@@ -479,6 +492,12 @@ export const messageSchema = v.variant("type", [
   archiveSession,
   unarchiveSession,
   archiveSessions,
+  moveToFolder,
+  fileSessions,
+  createFolder,
+  openExplorer,
+  renameFolder,
+  removeFolder,
   confirmDelete,
   renameSession,
   forkSession,
@@ -548,6 +567,7 @@ export const messageSchema = v.variant("type", [
   webviewError,
   reportIssue,
   ping,
+  showIntro,
   pong,
   promptRemovePermission,
   resetSettings,
@@ -566,8 +586,6 @@ export const messageSchema = v.variant("type", [
   fullTextResults,
   searchIndexReady,
   errorMsg,
-  reloadComplete,
-  projects,
   accountData,
   commands,
   hooks,
@@ -575,12 +593,8 @@ export const messageSchema = v.variant("type", [
   agents,
   quotaData,
   // === SESSIONS MESSAGES ===
-  search,
-  filter,
-  deleteSession,
   copyMarkdown,
   openFile,
-  sessionsDelta,
   terminalSessions,
   tempSessions,
   worktrees,

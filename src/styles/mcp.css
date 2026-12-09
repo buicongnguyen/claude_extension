@@ -206,11 +206,13 @@
   font-size: var(--fs-sm);
   line-height: 1.4;
 }
-/* The banner is a button (opens /mcp to re-auth); keep the full-width left-
-   aligned banner look and add interactive affordances. The orange fill/border
-   above come from the class, overriding the global bare-button reset. */
+/* The banner is a button (opens /mcp to re-auth); keep the left-aligned
+   banner look and add interactive affordances. The orange fill/border above
+   come from the class, overriding the global bare-button reset.
+   No `width: 100%`: as a child of the flex-column .panel it already stretches
+   to the space between its side margins, and 100% plus those margins ran it
+   28px past the panel edge, where overflow: hidden clipped "Open /mcp". */
 button.mcp-auth-banner {
-  width: 100%;
   text-align: left;
   cursor: pointer;
   font-family: inherit;
@@ -297,6 +299,32 @@ button.mcp-auth-banner {
 
 
 /* ──────────────────────────────────────────────────────────────────────────────
+   MCP — Catalog (full inline panel)
+   Rows are the list's own `.mcp-item` rows; these cover only what a catalog
+   row says that a configured row does not.
+   ────────────────────────────────────────────────────────────────────────────── */
+
+/* Prose, unlike the monospace connection string a configured row shows, so
+   it wraps instead of ellipsizing — a description cut mid-word says nothing. */
+.mcp-catalog-desc {
+  font-size: var(--fs-sm);
+  color: var(--fg-dim);
+  line-height: 1.4;
+  margin-top: var(--space-xs);
+}
+.mcp-catalog-hint {
+  font-size: var(--fs-xs);
+  color: var(--fg-dim);
+  margin-top: var(--space-xs);
+}
+
+.mcp-catalog-more {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-lg) var(--space-2xl) var(--space-xl);
+}
+
+/* ──────────────────────────────────────────────────────────────────────────────
    MCP — Add/Edit form (full inline panel)
    ────────────────────────────────────────────────────────────────────────────── */
 .mcp-form-title {
@@ -332,6 +360,13 @@ button.mcp-auth-banner {
 }
 .mcp-form-hint-error {
   color: var(--vscode-editorError-foreground, #f14c4c);
+}
+/* What a catalog server needs before it works. Sits just above the actions,
+   where the user's eye lands before pressing Add. */
+.mcp-form-note {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--fg-dim);
 }
 .mcp-form-actions {
   display: flex;

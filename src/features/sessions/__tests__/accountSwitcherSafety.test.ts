@@ -214,12 +214,17 @@ describe("saved switch diagnostics", () => {
     expect(state.audit.at(-1)).toMatchObject({ event: "operation_failed", fields: { stage: "save_current", code: "copy-failed" } });
     expect(state.audit.some((e) => e.event === "operation_cancelled")).toBe(false);
   });
-  it("treats explicit identity-confirmation cancellation as cancellation", async () => {
+  // A switch no longer asks to confirm the outgoing identity: while the
+  // outgoing tokens' owner is uncertain the engine refuses with
+  // identity-settling, which is reported as a failure, not a cancellation.
+  it("reports an identity-settling refusal as a failed switch", async () => {
     state.warning.mockResolvedValue("Switch");
-    state.switch.mockResolvedValue({ ok: false, error: "identity-unverified", cancelled: true });
+    state.switch.mockResolvedValue({ ok: false, error: "identity-settling", detail: "Try again in a few seconds" });
     await openAccountSwitcher(ctx); await choose("switch", "alice");
-    expect(state.audit.at(-1)).toMatchObject({ event: "operation_cancelled", fields: { code: "identity-unverified" } });
-    expect(state.error).not.toHaveBeenCalled();
+    expect(state.switch).toHaveBeenCalledTimes(1);
+    expect(state.audit.at(-1)).toMatchObject({ event: "operation_failed", fields: { stage: "switch", code: "identity-settling" } });
+    expect(state.audit.some((e) => e.event === "operation_cancelled")).toBe(false);
+    expect(state.error).toHaveBeenCalledWith("Switch failed: Try again in a few seconds.", "Open switch log");
   });
 });
 

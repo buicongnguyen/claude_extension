@@ -11,14 +11,21 @@
  */
 import * as vscode from "vscode";
 import type { PanelSink } from "../../extension/panelSink";
+import { claudeCli } from "../../extension/claudeCli";
 import * as path from "path";
+import { CLAUDE_JSON_FILE } from "../../core/config";
 import {
   addMcpServer,
+  cliServerKey,
   deleteMcpServer,
   globalMcpFileFor,
   globalMcpConfigFile,
+  isLegacyGlobalMcpServer,
+  projectMcpAncestorFile,
+  projectMcpFileFor,
   parseMcpServers,
   readMcpAuthNeeds,
+  setMcpServerDisabled,
   setProjectMcpServerDisabled,
   updateMcpServer,
 } from "./parser";
@@ -41,7 +48,9 @@ export interface McpHostContext {
 
 /** Coerce an arbitrary string scope to a known MCP scope, else null. */
 function asScope(value: string): McpServerScope | null {
-  return value === "global" || value === "project" || value === "plugin" ? value : null;
+  return value === "global" || value === "project" || value === "local" || value === "plugin"
+    ? value
+    : null;
 }
 
 /**
@@ -120,7 +129,11 @@ export async function handleMcpMessage(
           vscode.window.showErrorMessage("No workspace folder open");
           return true;
         }
-        configPath = path.join(workspace, ".mcp.json");
+        // The nearest .mcp.json declaring the server — it may be an ancestor's.
+        configPath = msg.name ? projectMcpFileFor(msg.name, workspace) : path.join(workspace, ".mcp.json");
+      } else if (scope === "local") {
+        // Local servers sit in this workspace's `projects` entry.
+        configPath = CLAUDE_JSON_FILE;
       } else {
         // Global servers live in ~/.claude.json, not the legacy
         // ~/.claude/mcp.json. Route by the specific server's owning
@@ -139,29 +152,40 @@ export async function handleMcpMessage(
 
     case "toggleMcpServer": {
       const scope = asScope(msg.scope);
-      // Only project-scope servers can be toggled: Claude Code's
-      // enable/disable mechanism (the disabledMcpjsonServers arrays)
-      // governs project .mcp.json servers only. Global and plugin
-      // servers have no such switch.
-      if (scope !== "project") {
-        vscode.window.showErrorMessage(
-          `"${msg.name}" can't be disabled from here — only project (.mcp.json) servers support enable/disable. Edit the config to remove a global or plugin server.`,
-        );
+      if (scope === null || (scope === "plugin" && !msg.pluginName)) {
+        console.error("[claude-manager] rejected toggle for an unknown MCP server", msg);
         return true;
       }
+      // Every toggle is per project, so it needs one open.
       const workspace = ctx.getWorkspace();
       if (!workspace) {
         vscode.window.showErrorMessage("No workspace folder open");
         return true;
       }
-      const ok = setProjectMcpServerDisabled(msg.name, msg.disabled, workspace);
-      if (ok && wv) {
-        pushServers(ctx, wv);
-      } else if (!ok) {
+      if (scope === "global" && isLegacyGlobalMcpServer(msg.name)) {
         vscode.window.showErrorMessage(
-          `Failed to ${msg.disabled ? "disable" : "enable"} ${msg.name}`,
+          `"${msg.name}" is declared only in the legacy ~/.claude/mcp.json, which Claude Code does not read — it never loads, so there is nothing to switch off. Move it into ~/.claude.json to use it.`,
+        );
+        return true;
+      }
+      // Project servers keep their approval arrays in settings.local.json;
+      // every other scope uses the /mcp list in ~/.claude.json.
+      const result =
+        scope === "project"
+          ? setProjectMcpServerDisabled(msg.name, msg.disabled, workspace)
+          : setMcpServerDisabled(
+              cliServerKey({ name: msg.name, scope, pluginName: msg.pluginName }),
+              msg.disabled,
+              workspace,
+            );
+      if (!result.ok) {
+        vscode.window.showErrorMessage(
+          `Failed to ${msg.disabled ? "disable" : "enable"} ${msg.name}: ${result.error}`,
         );
       }
+      // Re-read either way: the switch reflects what is on disk now, not
+      // what the click asked for.
+      if (wv) pushServers(ctx, wv);
       return true;
     }
 
@@ -173,8 +197,15 @@ export async function handleMcpMessage(
         );
         return true;
       }
+      const workspace = ctx.getWorkspace();
       const target =
-        scope === "project" ? "the project's .mcp.json" : globalMcpFileFor(msg.name);
+        scope === "project"
+          ? workspace
+            ? projectMcpFileFor(msg.name, workspace)
+            : "the project's .mcp.json"
+          : scope === "local"
+            ? `this project's entry in ${CLAUDE_JSON_FILE}`
+            : globalMcpFileFor(msg.name);
       const choice = await vscode.window.showWarningMessage(
         `Delete MCP server "${msg.name}"?`,
         {
@@ -184,11 +215,11 @@ export async function handleMcpMessage(
         "Delete",
       );
       if (choice !== "Delete") return true;
-      const ok = deleteMcpServer(msg.name, scope, ctx.getWorkspace());
-      if (ok && wv) {
+      const result = deleteMcpServer(msg.name, scope, workspace);
+      if (!result.ok) {
+        vscode.window.showErrorMessage(result.error ?? `Failed to delete ${msg.name}`);
+      } else if (wv) {
         pushServers(ctx, wv);
-      } else if (!ok) {
-        vscode.window.showErrorMessage(`Failed to delete ${msg.name}`);
       }
       return true;
     }
@@ -197,14 +228,33 @@ export async function handleMcpMessage(
       const result = addMcpServer(msg.server, ctx.getWorkspace());
       if (!result.ok) {
         vscode.window.showErrorMessage(result.error ?? "Failed to add MCP server.");
-      } else if (wv) {
-        pushServers(ctx, wv);
+      } else {
+        if (result.notice) vscode.window.showInformationMessage(result.notice);
+        if (wv) pushServers(ctx, wv);
       }
       return true;
     }
 
     case "updateMcpServer": {
-      const result = updateMcpServer(msg.originalName, msg.server, ctx.getWorkspace());
+      const workspace = ctx.getWorkspace();
+      // An ancestor .mcp.json is shared by every project beneath its folder;
+      // rewriting it from here must be a deliberate choice.
+      const shared =
+        msg.server.scope === "project" && workspace
+          ? projectMcpAncestorFile(msg.originalName, workspace)
+          : null;
+      if (shared) {
+        const choice = await vscode.window.showWarningMessage(
+          `Edit "${msg.originalName}" in a shared .mcp.json?`,
+          {
+            modal: true,
+            detail: `It is declared in ${shared}, outside this workspace. The change applies to every project under ${path.dirname(shared)}.`,
+          },
+          "Save",
+        );
+        if (choice !== "Save") return true;
+      }
+      const result = updateMcpServer(msg.originalName, msg.server, workspace);
       if (!result.ok) {
         vscode.window.showErrorMessage(result.error ?? "Failed to update MCP server.");
       } else if (wv) {
@@ -214,14 +264,15 @@ export async function handleMcpMessage(
     }
 
     case "authenticateMcp": {
-      // The protocol accepts only safe CLI names. No shell-specific escaping
-      // is needed, so the same command is safe in PowerShell, cmd, and POSIX shells.
-      ctx.runShellCommand(`mcp login ${msg.name}`, `claude mcp login ${msg.name}`);
+      // `claude mcp login <name>` runs the OAuth flow from the terminal. The
+      // protocol accepts only safe CLI names, so no shell-specific escaping is
+      // needed and the same command works in PowerShell, cmd and POSIX shells.
+      ctx.runShellCommand(`mcp login ${msg.name}`, `${claudeCli()} mcp login ${msg.name}`);
       return true;
     }
 
     case "logoutMcp": {
-      ctx.runShellCommand(`mcp logout ${msg.name}`, `claude mcp logout ${msg.name}`);
+      ctx.runShellCommand(`mcp logout ${msg.name}`, `${claudeCli()} mcp logout ${msg.name}`);
       return true;
     }
 
@@ -235,7 +286,7 @@ export async function handleMcpMessage(
     case "mcpListStatus": {
       // Connection status for url-transport servers: Claude Code probes,
       // the extension only launches the command.
-      ctx.runShellCommand("mcp list", "claude mcp list");
+      ctx.runShellCommand("mcp list", `${claudeCli()} mcp list`);
       return true;
     }
 

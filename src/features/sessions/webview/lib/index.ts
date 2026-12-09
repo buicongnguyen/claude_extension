@@ -4,11 +4,13 @@
  */
 export {
   buildRows,
+  folderKey,
   flattenGroups,
   sessionDayLabel,
   type Row,
 } from "./groups";
 export {
+  isKept,
   matchesScope,
   matchesProject,
   matchesDate,
@@ -21,7 +23,6 @@ export {
   buildBranchOptions,
   buildProjectOptions,
   listBranches,
-  orderProjects,
   type BranchOption,
   type ProjectOption,
 } from "./options";
@@ -29,6 +30,7 @@ export {
   buildWorktreeOptions,
   currentRepoRoot,
   hasWorktrees,
+  isOtherProject,
   isSameRepo,
   matchesWorktreeFilter,
   pathTail,
@@ -36,4 +38,22 @@ export {
   type WorktreeFilter,
   type WorktreeMap,
   type WorktreeOption,
+  type WorkspaceScope,
 } from "./worktrees";
+export {
+  type ExplorerInput,
+  type ExplorerItem,
+  type ExplorerLocation,
+  type ExplorerSort,
+  type SortKey,
+  HOME,
+  buildItems,
+  chunk,
+  locationCounts,
+  locationKey,
+  locationLabel,
+  rangeKeys,
+  sameLocation,
+  sessionKey,
+  sessionTitle,
+} from "./explorer";

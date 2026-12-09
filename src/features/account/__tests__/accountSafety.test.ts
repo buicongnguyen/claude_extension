@@ -8,25 +8,36 @@ const fixture = vi.hoisted(() => {
   const p = require("path") as typeof import("path");
   const o = require("os") as typeof import("os");
   const home = f.mkdtempSync(p.join(o.tmpdir(), "manager-review-"));
-  return { home, claude: p.join(home, ".claude"), vault: p.join(home, "vault") };
+  return { home, claude: p.join(home, ".claude"), vault: p.join(home, "vault"), json: p.join(home, ".claude.json") };
 });
 vi.mock("os", async (original) => ({ ...(await original<typeof import("os")>()), homedir: () => fixture.home }));
-vi.mock("../../../core/config", () => ({ CLAUDE_DIR: fixture.claude }));
+vi.mock("../../../core/config", async (original) => ({
+  ...(await original<typeof import("../../../core/config")>()),
+  CLAUDE_DIR: fixture.claude,
+  SECURE_STORAGE_DIR: fixture.claude,
+  CLAUDE_JSON_FILE: fixture.json,
+}));
 vi.mock("fs", async (original) => ({ ...(await original<typeof import("fs")>()) }));
 
 import { closeProfileVault, initializeProfileVault, writeProfileFile } from "../profileVault";
-import { saveProfile, switchProfile, syncActiveProfile, updateProfile, captureProfileUpdate } from "../profiles";
-import { clearClaudeJsonCache } from "../claudeJsonCache";
+import {
+  saveProfile, switchProfile, syncActiveProfile, updateProfile, captureProfileUpdate,
+  findInterruptedSwitch, restoreInterruptedSwitch,
+} from "../profiles";
+import { clearClaudeJsonCache } from "../../../core/claudeJsonCache";
 
 import { readAccountSnapshot, SNAPSHOT_FILE } from "../accountSnapshot";
-import { SWITCH_BACKUP, recoverPendingSwitch, hasPendingSwitch } from "../liveSwitch";
-import { updateProfileWithConfirmation, switchProfileWithConfirmation } from "../../sessions/profileActions";
+import { updateProfileWithConfirmation } from "../../sessions/profileActions";
 import * as vscode from "vscode";
 
 let secrets: Map<string, string>;
 const storage = { get: async (name: string) => secrets.get(name), store: async (name: string, raw: string) => { secrets.set(name, raw); } };
-const config = path.join(fixture.home, ".claude.json");
+const config = fixture.json;
 const credentials = path.join(fixture.claude, ".credentials.json");
+/** The upstream engine's crash journal for an in-flight switch. */
+const SWITCH_JOURNAL = `${config}.claude-manager-switch.bak`;
+/** The 2.15.x fork's config copy; this engine never replays or removes it. */
+const FORK_215_BACKUP = `${config}.manager-personal.bak`;
 const slotFile = (slug: string, file: string) => path.join(fixture.vault, slug, file);
 function writeIdentity(account: string) {
   fs.writeFileSync(config, JSON.stringify({ oauthAccount: { accountUuid: account, emailAddress: `${account}@example.test` }, userID: "same-device", projects: { preserved: true } }));
@@ -36,6 +47,20 @@ function writeTokens(account: string) {
   fs.writeFileSync(credentials, JSON.stringify({ claudeAiOauth: { accessToken: `sk-ant-oat01-synthetic-${account}`, refreshToken: `synthetic-refresh-${account}`, expiresAt: 9999999999999 } }));
 }
 function login(account: string) { writeIdentity(account); writeTokens(account); }
+function backdate(file: string, msAgo: number) {
+  const when = new Date(Date.now() - msAgo);
+  fs.utimesSync(file, when, when);
+}
+/** New opaque tokens written seconds after the identity: their owner is not yet certain. */
+function rotateUnsettled(account: string) {
+  backdate(config, 5_000);
+  writeTokens(account);
+}
+/** A rotation that has settled past the /login window: a plain refresh. */
+function settle() {
+  backdate(config, 120_000);
+  backdate(credentials, 60_000);
+}
 beforeEach(async () => {
   fs.mkdirSync(fixture.claude, { recursive: true });
   secrets = new Map();
@@ -55,30 +80,38 @@ describe("review: account preservation under transitions and failures", () => {
     login("alice"); expect(saveProfile("Account 1").ok).toBe(true);
     const saved = readAccountSnapshot(path.join(fixture.vault, "account-1")).credsRaw;
     // /login is between its credentials write and its identity/config write.
-    writeTokens("bob");
-    syncActiveProfile();
+    rotateUnsettled("bob");
+    expect(syncActiveProfile().kind).toBe("deferred");
     writeIdentity("bob");
-    syncActiveProfile();
+    expect(syncActiveProfile()).toEqual({ kind: "none" });
     expect(readAccountSnapshot(path.join(fixture.vault, "account-1")).credsRaw).toBe(saved);
   });
 
-  it("keeps a recovery backup when credential writing and identity rollback both fail", () => {
+  /** Switch B → A where the credentials write AND the identity rollback both fail. */
+  function interruptSwitch() {
     login("alice"); expect(saveProfile("Account 1").ok).toBe(true);
     login("bob"); expect(saveProfile("Account 2").ok).toBe(true);
+    settle();
     const originalRename = fs.renameSync;
-    const originalCopy = fs.copyFileSync;
+    let configWrites = 0;
     vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
       if (String(to) === credentials) throw Object.assign(Error("synthetic write failure"), { code: "EACCES" });
+      // The switch's own identity write lands; the rollback's does not.
+      if (String(to) === config && ++configWrites > 1) throw Object.assign(Error("synthetic rollback failure"), { code: "EACCES" });
       return originalRename(from, to);
     });
-    vi.spyOn(fs, "copyFileSync").mockImplementation((from, to, flags) => {
-      if (String(from) === SWITCH_BACKUP) throw Object.assign(Error("synthetic rollback failure"), { code: "EACCES" });
-      return originalCopy(from, to, flags);
-    });
-    expect(switchProfile("account-1").ok).toBe(false);
+    const result = switchProfile("account-1");
+    vi.restoreAllMocks();
+    return result;
+  }
+
+  it("keeps the switch journal when credential writing and identity rollback both fail", () => {
+    const result = interruptSwitch();
+    expect(result).toMatchObject({ ok: false, error: "copy-failed" });
+    if (!result.ok) expect(result.detail).toContain("offer to recover it the next time it starts");
     expect(JSON.parse(fs.readFileSync(config, "utf8")).oauthAccount.accountUuid).toBe("alice");
     expect(fs.readFileSync(credentials, "utf8")).toContain("synthetic-bob");
-    expect(fs.existsSync(SWITCH_BACKUP)).toBe(true);
+    expect(fs.existsSync(SWITCH_JOURNAL)).toBe(true);
   });
 
   it("keeps the entire saved snapshot when the atomic commit fails", () => {
@@ -123,36 +156,48 @@ describe("review: account preservation under transitions and failures", () => {
     // Picker's active row and its Update button still refer to account-1.
     login("bob");
     const result = updateProfile("account-1");
-    expect(result.ok).toBe(false);
+    expect(result).toMatchObject({ ok: false, error: "account-mismatch" });
   });
 
-  it("requires confirmation for a full opaque rotation, then preserves it across a round trip", async () => {
-    login("alice"); saveProfile("Account 1");
-    login("bob"); saveProfile("Account 2");
-    writeTokens("bob-rotated");
-    expect(syncActiveProfile()).toBeNull();
-    expect(switchProfile("account-1")).toMatchObject({ ok: false, error: "identity-unverified" });
-    vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Confirm same account" as never);
-    expect((await switchProfileWithConfirmation("account-1")).ok).toBe(true);
+  it("waits out a full opaque rotation, then preserves it across a round trip", () => {
+    login("alice"); expect(saveProfile("Account 1").ok).toBe(true);
+    login("bob"); expect(saveProfile("Account 2").ok).toBe(true);
+    rotateUnsettled("bob-rotated");
+    // Owner not yet certain: neither the sync nor a switch may file or drop it.
+    expect(syncActiveProfile().kind).toBe("deferred");
+    expect(switchProfile("account-1")).toMatchObject({ ok: false, error: "identity-settling" });
+    expect(fs.readFileSync(credentials, "utf8")).toContain("synthetic-bob-rotated");
+    // Once settled it is a refresh of bob: the switch captures it first.
+    settle();
+    expect(switchProfile("account-1").ok).toBe(true);
+    expect(readAccountSnapshot(path.join(fixture.vault, "account-2")).credsRaw).toContain("synthetic-bob-rotated");
     expect(switchProfile("account-2").ok).toBe(true);
     expect(fs.readFileSync(credentials, "utf8")).toContain("synthetic-bob-rotated");
   });
 
   it("leaves both saved and live tokens untouched when confirmation is cancelled", async () => {
-    login("alice"); saveProfile("Account 1");
+    login("alice"); expect(saveProfile("Account 1").ok).toBe(true);
     const saved = readAccountSnapshot(path.join(fixture.vault, "account-1"));
-    writeTokens("alice-rotated");
+    rotateUnsettled("alice-rotated");
     const live = fs.readFileSync(credentials, "utf8");
     vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue(undefined);
-    expect((await updateProfileWithConfirmation("account-1")).ok).toBe(false);
+    expect(await updateProfileWithConfirmation("account-1")).toMatchObject({ ok: false, cancelled: true });
     expect(readAccountSnapshot(path.join(fixture.vault, "account-1"))).toEqual(saved);
     expect(fs.readFileSync(credentials, "utf8")).toBe(live);
   });
 
+  it("saves the changed login once the user confirms it is the same account", async () => {
+    login("alice"); expect(saveProfile("Account 1").ok).toBe(true);
+    rotateUnsettled("alice-rotated");
+    vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Confirm same account" as never);
+    expect((await updateProfileWithConfirmation("account-1")).ok).toBe(true);
+    expect(readAccountSnapshot(path.join(fixture.vault, "account-1")).credsRaw).toContain("synthetic-alice-rotated");
+  });
+
   it("rejects tokens changing again while confirmation is open", async () => {
-    login("alice"); saveProfile("Account 1");
+    login("alice"); expect(saveProfile("Account 1").ok).toBe(true);
     const saved = readAccountSnapshot(path.join(fixture.vault, "account-1"));
-    writeTokens("alice-rotated");
+    rotateUnsettled("alice-rotated");
     vi.spyOn(vscode.window, "showWarningMessage").mockImplementation(async () => {
       writeTokens("another-login");
       return "Confirm same account" as never;
@@ -162,7 +207,7 @@ describe("review: account preservation under transitions and failures", () => {
   });
 
   it("rejects a different saved generation after confirmation was captured", () => {
-    login("alice"); saveProfile("Account 1");
+    login("alice"); expect(saveProfile("Account 1").ok).toBe(true);
     writeTokens("alice-rotated");
     const approval = captureProfileUpdate("account-1");
     expect(approval.ok).toBe(true); if (!approval.ok) return;
@@ -172,74 +217,75 @@ describe("review: account preservation under transitions and failures", () => {
   });
 
   it("does not restore stale tokens when asked to switch to the already active account", () => {
-    login("alice"); saveProfile("Account 1");
-    writeTokens("alice-rotated");
+    login("alice"); expect(saveProfile("Account 1").ok).toBe(true);
+    rotateUnsettled("alice-rotated");
     const before = fs.readFileSync(credentials, "utf8");
-    expect(switchProfile("account-1")).toMatchObject({ ok: false, error: "identity-unverified" });
+    expect(switchProfile("account-1")).toMatchObject({ ok: false, error: "identity-settling" });
+    expect(fs.readFileSync(credentials, "utf8")).toBe(before);
+    // Settled: the slot captures the rotation first, so reselecting keeps it.
+    settle();
+    expect(switchProfile("account-1").ok).toBe(true);
     expect(fs.readFileSync(credentials, "utf8")).toBe(before);
   });
 
-  function interruptSwitch() {
-    login("alice"); saveProfile("Account 1");
-    login("bob"); saveProfile("Account 2");
-    const originalRename = fs.renameSync, originalCopy = fs.copyFileSync;
-    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
-      if (String(to) === credentials) throw Error("synthetic credential failure");
-      return originalRename(from, to);
-    });
-    vi.spyOn(fs, "copyFileSync").mockImplementation((from, to, flags) => {
-      if (String(from) === SWITCH_BACKUP) throw Error("synthetic rollback failure");
-      return originalCopy(from, to, flags);
-    });
-    expect(switchProfile("account-1")).toMatchObject({ ok: false, error: "recovery-required" });
-    vi.restoreAllMocks();
-  }
-
-  it("recovers an interrupted switch after reopening the vault", async () => {
+  it("offers and performs recovery of an interrupted switch after reopening the vault", async () => {
     interruptSwitch();
-    expect(hasPendingSwitch()).toBe(true);
     closeProfileVault(); await initializeProfileVault(storage, fixture.vault);
-    expect(recoverPendingSwitch()).toEqual({ ok: true });
-    expect(JSON.parse(fs.readFileSync(config, "utf8")).oauthAccount.accountUuid).toBe("bob");
+    backdate(SWITCH_JOURNAL, 120_000);
+    const pending = findInterruptedSwitch();
+    expect(pending).toMatchObject({ path: SWITCH_JOURNAL, legacy: false, email: "bob@example.test" });
+    expect(restoreInterruptedSwitch(pending!)).toEqual({ ok: true, data: "restored" });
+    const restored = JSON.parse(fs.readFileSync(config, "utf8"));
+    expect(restored.oauthAccount.accountUuid).toBe("bob");
+    expect(restored.projects).toEqual({ preserved: true });
     expect(fs.readFileSync(credentials, "utf8")).toContain("synthetic-bob");
-    expect(hasPendingSwitch()).toBe(false);
-    expect(fs.existsSync(SWITCH_BACKUP)).toBe(false);
+    expect(fs.existsSync(SWITCH_JOURNAL)).toBe(false);
   });
 
   it("does not overwrite an unrelated later login during recovery", () => {
     interruptSwitch();
     login("charlie");
     const before = fs.readFileSync(credentials, "utf8");
-    expect(recoverPendingSwitch()).toMatchObject({ ok: false, error: "recovery-required" });
+    // While the journal is on disk nothing is saved or synced…
+    expect(saveProfile("Charlie")).toMatchObject({ ok: false, error: "switch-interrupted" });
+    expect(syncActiveProfile()).toEqual({ kind: "none" });
+    // …and the sweep sees the state has moved on: nothing is restored.
+    backdate(SWITCH_JOURNAL, 120_000);
+    expect(findInterruptedSwitch()).toBeNull();
+    expect(fs.existsSync(SWITCH_JOURNAL)).toBe(false);
     expect(fs.readFileSync(credentials, "utf8")).toBe(before);
-    expect(hasPendingSwitch()).toBe(true);
-    expect(saveProfile("Charlie")).toMatchObject({ ok: false, error: "recovery-required" });
-    expect(syncActiveProfile()).toBeNull();
+    expect(JSON.parse(fs.readFileSync(config, "utf8")).oauthAccount.accountUuid).toBe("charlie");
+    expect(saveProfile("Charlie").ok).toBe(true);
   });
 
-  it("keeps the completed new login when a crash interrupts only commit cleanup", async () => {
-    login("alice"); saveProfile("Account 1");
-    login("bob"); saveProfile("Account 2");
+  it("keeps the completed new login when a crash interrupts only the journal cleanup", () => {
+    login("alice"); expect(saveProfile("Account 1").ok).toBe(true);
+    login("bob"); expect(saveProfile("Account 2").ok).toBe(true);
+    settle();
     const originalRemove = fs.rmSync;
     vi.spyOn(fs, "rmSync").mockImplementation((file, options) => {
-      if (String(file) === path.join(fixture.vault, ".switch-recovery.enc")) throw Error("synthetic interrupted commit cleanup");
+      if (String(file) === SWITCH_JOURNAL) throw Error("synthetic interrupted commit cleanup");
       return originalRemove(file, options);
     });
-    expect(switchProfile("account-1")).toMatchObject({ ok: false, error: "recovery-required" });
+    expect(switchProfile("account-1").ok).toBe(true);
     vi.restoreAllMocks();
-    closeProfileVault(); await initializeProfileVault(storage, fixture.vault);
-    expect(recoverPendingSwitch()).toEqual({ ok: true });
+    expect(fs.existsSync(SWITCH_JOURNAL)).toBe(true);
+    backdate(SWITCH_JOURNAL, 120_000);
+    // The switch completed: the sweep clears the journal and restores nothing.
+    expect(findInterruptedSwitch()).toBeNull();
+    expect(fs.existsSync(SWITCH_JOURNAL)).toBe(false);
     expect(fs.readFileSync(credentials, "utf8")).toContain("synthetic-alice");
     expect(JSON.parse(fs.readFileSync(config, "utf8")).oauthAccount.accountUuid).toBe("alice");
   });
 
-  it("retains an orphan backup instead of silently deleting it", () => {
-    login("alice"); saveProfile("Account 1");
-    login("bob"); saveProfile("Account 2");
-    fs.writeFileSync(SWITCH_BACKUP, "existing recovery data");
+  it("retains a 2.15 recovery record instead of silently deleting it", () => {
+    login("alice"); expect(saveProfile("Account 1").ok).toBe(true);
+    login("bob"); expect(saveProfile("Account 2").ok).toBe(true);
+    fs.writeFileSync(FORK_215_BACKUP, "existing recovery data");
     const before = fs.readFileSync(credentials, "utf8");
     expect(switchProfile("account-1")).toMatchObject({ ok: false, error: "recovery-required" });
-    expect(fs.readFileSync(SWITCH_BACKUP, "utf8")).toBe("existing recovery data");
+    expect(findInterruptedSwitch()).toBeNull();
+    expect(fs.readFileSync(FORK_215_BACKUP, "utf8")).toBe("existing recovery data");
     expect(fs.readFileSync(credentials, "utf8")).toBe(before);
   });
 

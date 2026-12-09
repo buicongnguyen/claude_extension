@@ -6,7 +6,7 @@
  */
 import { useRef, useState } from "preact/hooks";
 import { BackButton, Button, Icon, Menu, type MenuItem } from "../../../../../webview/shared/ui";
-import { isUrlTransport, maskSensitiveValue } from "../../lib";
+import { canToggleMcp, isUrlTransport, maskSensitiveValue } from "../../lib";
 import type { McpServer } from "../../../types";
 import { ScopeBadge, TypeBadge } from "../McpBadges";
 
@@ -62,10 +62,6 @@ export function DetailView(props: DetailViewProps) {
   };
 
   const isPlugin = server.scope === "plugin";
-  // Only project .mcp.json servers can be enabled/disabled — Claude
-  // Code's toggle mechanism (the disabledMcpjsonServers arrays) governs
-  // project servers only. Global/plugin servers have no such switch.
-  const canToggle = server.scope === "project";
   const isUrl = isUrlTransport(server);
   // Health dot is a LOCAL, offline check: does the stdio launch command resolve
   // on PATH? It is NOT a live connection/online status (url servers get no dot).
@@ -123,7 +119,7 @@ export function DetailView(props: DetailViewProps) {
             Edit
           </Button>
         ) : null}
-        {canToggle ? (
+        {canToggleMcp(server) ? (
           <Button iconName={server.disabled ? "play" : "x"} onClick={() => onToggle(server)}>
             {server.disabled ? "Enable" : "Disable"}
           </Button>
@@ -140,17 +136,24 @@ export function DetailView(props: DetailViewProps) {
         </span>
       </div>
 
+      {server.legacyFile ? (
+        <div class="mcp-readonly-note">
+          Declared only in <code>~/.claude/mcp.json</code>, which Claude Code does not read — this
+          server never loads. Move its entry into <code>~/.claude.json</code> to use it.
+        </div>
+      ) : null}
+
+      {server.ancestorFile ? (
+        <div class="mcp-readonly-note">
+          Declared in <code>{server.ancestorFile}</code>, outside this workspace and shared by every
+          project beneath it.
+        </div>
+      ) : null}
+
       {isPlugin ? (
         <div class="mcp-readonly-note">
           Owned by plugin {server.pluginName ?? ""} — managed by Claude Code's{" "}
           <code>/plugin</code> command.
-        </div>
-      ) : null}
-
-      {server.scope === "global" ? (
-        <div class="mcp-readonly-note mcp-global-note">
-          User-scope servers can't be enabled/disabled by Claude Code — remove the
-          entry from <code>~/.claude.json</code> to stop using it.
         </div>
       ) : null}
 

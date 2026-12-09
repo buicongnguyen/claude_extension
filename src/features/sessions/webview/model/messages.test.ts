@@ -11,15 +11,15 @@ vi.mock("../../../../webview/shared/hooks", () => ({
 
 import type { Message } from "../../../../shared/protocol/messages";
 import type { Session, SessionDetail, SessionGroup } from "../../types";
-import { handleDelta, handleMessage } from "./messages";
+import { handleMessage } from "./messages";
 import {
   currentBranchSignal,
-  deletedSignal,
   detailLoadingSignal,
   detailSignal,
   fullTextLoadingSignal,
   loadedSignal,
   pinnedSignal,
+  foldersSignal,
   searchIndexReadySignal,
   searchPendingSignal,
   searchQuerySignal,
@@ -65,6 +65,7 @@ describe("sessions message handling", () => {
   });
 
   it("stores detail and clears the loading flag", () => {
+    selectedIdSignal.value = "a";
     detailLoadingSignal.value = true;
     const detail = { ...session("a"), messages: [] } as SessionDetail;
     handleMessage({ type: "sessionDetail", data: detail } as Message);
@@ -72,10 +73,22 @@ describe("sessions message handling", () => {
     expect(detailLoadingSignal.value).toBe(false);
   });
 
-  it("applies userState pinned + deleted ids", () => {
-    handleMessage({ type: "userState", pinned: ["a"], deleted: ["b"], renames: {} } as Message);
+  it("ignores detail for a session this view does not have open", () => {
+    selectedIdSignal.value = "a";
+    detailLoadingSignal.value = true;
+    handleMessage({ type: "sessionDetail", data: { ...session("b"), messages: [] } } as Message);
+    expect(detailSignal.value).toBeNull();
+    expect(detailLoadingSignal.value).toBe(true);
+  });
+
+  it("applies userState pinned ids", () => {
+    handleMessage({ type: "userState", pinned: ["a"], renames: {} } as Message);
     expect([...pinnedSignal.value]).toEqual(["a"]);
-    expect([...deletedSignal.value]).toEqual(["b"]);
+  });
+
+  it("applies userState folder assignments", () => {
+    handleMessage({ type: "userState", folders: { a: "auth" } } as Message);
+    expect([...foldersSignal.value]).toEqual([["a", "auth"]]);
   });
 
   it("navigateList resets to the list view", () => {
@@ -101,12 +114,6 @@ describe("sessions message handling", () => {
     handleMessage({ type: "fullTextResults", query: "stale", ids: ["y"] } as Message);
     setFullTextHits("deploy", ["x"]);
     expect(true).toBe(true);
-  });
-
-  it("applies a delta to the session list", () => {
-    sessionsSignal.value = [session("a"), session("b")];
-    handleDelta({ added: [session("c")], removed: ["a"] });
-    expect(sessionsSignal.value.map((s) => s.id).sort()).toEqual(["b", "c"]);
   });
 
   it("ignores unrelated message types", () => {

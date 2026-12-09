@@ -3,7 +3,7 @@ import { isAccountFocusedMode } from "../../core/workloadPolicy";
  * File-watcher dispatch for the sessions view provider.
  *
  * Owns the VS Code FileSystemWatcher fleet that keeps the panel in sync
- * with ~/.claude without polling:
+ * with Claude Code's config dir (~/.claude or CLAUDE_CONFIG_DIR) without polling:
  *   - account files (.claude.json, settings.json, credentials) → account reparse
  *   - history.jsonl + projects/**.jsonl → session list refresh (targeted or full)
  *   - sessions/*.json (PID files) → live-state refresh
@@ -16,27 +16,31 @@ import * as vscode from "vscode";
 import type { PanelSink } from "../../extension/panelSink";
 import { postAccountData } from "./accountPush";
 import * as path from "path";
-import * as os from "os";
 import * as fs from "fs";
 import {
   groupSessions,
   getStats,
-  getUniqueProjects,
   readLiveSessions,
   applyLiveState,
 } from "./parser";
 import { parseSessionsAsync, reparseSessionsBatchAsync, getWorkerParseWarning as getLastParseWarning } from "./sessionWorkerClient";
-import { loadState } from "./state";
-import { getTempSessionIds } from "../../extension/ephemeralSession";
-import { CLAUDE_MANAGER_DIR, STATUSLINE_CACHE_FILE } from "../../core/config";
+import { loadRenames } from "./renames";
+import { getTempSessionIds } from "./ephemeralSession";
+import {
+  CLAUDE_DIR,
+  CLAUDE_JSON_FILE,
+  CLAUDE_MANAGER_DIR,
+  STATUSLINE_CACHE_FILE,
+} from "../../core/config";
 import { getWorkspace } from "../../extension/workspace";
-import { clearClaudeJsonCache } from "../account/claudeJsonCache";
+import { clearClaudeJsonCache } from "../../core/claudeJsonCache";
+import { CREDENTIALS_FILE } from "../account/credentials";
 import { parseAccountData } from "../account/parser";
 import { revalidateModelCache } from "../account/models";
 import { warmUsageAggregate } from "../account/projectStats";
 import { readQuota } from "../account/quota";
 import { rememberActiveQuota } from "../account/quotaHistory";
-import { syncActiveProfile as syncActiveProfileSnapshot } from "../account/profiles";
+import { syncActiveProfile as syncActiveProfileSnapshot, type SyncOutcome } from "../account/profiles";
 import type { Session } from "./types";
 import type { AccountData } from "../account/types";
 import type { ConfigFeature } from "./providerActions";
@@ -105,20 +109,25 @@ export function createWatchers(ctx: WatcherContext): vscode.Disposable {
   const watchers: vscode.FileSystemWatcher[] = [];
   let accountReparseTimer: NodeJS.Timeout | undefined;
   let profileSyncTimer: NodeJS.Timeout | undefined;
-  let profileSyncAttempts = 0;
-  // Yield to Claude's refresh locks, then retry a bounded number of times.
-  // No live credentials are written and no window is reloaded by this path.
+  // Mirror live token rotations into the saved slot. Anthropic single-use
+  // rotates refresh tokens, so a slot whose snapshot predates the latest
+  // rotation fails on a future switch. The sync takes none of Claude's
+  // locks, so a long refresh cannot starve it. Deferred = the tokens just
+  // changed and their owner isn't certain yet (mid-/login): the identity
+  // write that settles it usually fires this watcher again; a plain token
+  // refresh never does, so look again once the settle window has passed.
   const tryProfileSync = (): void => {
     profileSyncTimer = undefined;
-    profileSyncAttempts++;
-    let synced: string | null = null;
-    try { synced = syncActiveProfileSnapshot(); }
-    catch { /* A temporary credential-store failure must not break the watcher. */ }
-    if (!synced && profileSyncAttempts < 3) {
-      profileSyncTimer = setTimeout(tryProfileSync, profileSyncAttempts * 1000);
+    let sync: SyncOutcome = { kind: "none" };
+    try { sync = syncActiveProfileSnapshot(); }
+    catch (err) { console.warn("[claude-manager] sync active profile failed:", err); }
+    if (sync.kind === "deferred") {
+      profileSyncTimer = setTimeout(tryProfileSync, sync.retryInMs);
+      return;
     }
+    // A fresh snapshot changes the saved-login time shown in the panel.
     const wv = ctx.getWebview();
-    if (wv) {
+    if (sync.kind === "synced" && wv) {
       try { postAccountData(wv, parseAccountData(getWorkspace() || undefined), true); }
       catch { /* The next account event can refresh the display. */ }
     }
@@ -137,27 +146,35 @@ export function createWatchers(ctx: WatcherContext): vscode.Disposable {
   const USAGE_PUSH_THROTTLE_MS = 10_000;
   let lastUsagePushAt = 0;
 
-  // Account-relevant files live in ~/.claude/ and ~/.claude.json.
+  // Account-relevant files: settings and stats in the config dir, plus the
+  // main config file and the credentials file, which CLAUDE_CONFIG_DIR and
+  // CLAUDE_SECURESTORAGE_CONFIG_DIR can each put elsewhere (by default
+  // ~/.claude.json and ~/.claude/.credentials.json).
   //
   // Resolve symlinks: on Windows (and some Linux configs) FileSystemWatcher
   // does not bubble events from the symlink target through the link. Users
   // with dotfile setups often have ~/.claude as a symlink — without this
   // resolve, sessions never refresh until they manually click reload.
-  const home = os.homedir();
-  let claudeDir = path.join(home, ".claude");
-  try {
-    claudeDir = fs.realpathSync(claudeDir);
-  } catch {
-    // Directory doesn't exist yet (brand-new machine) — fall through with
-    // the unresolved path so the watcher attaches when Claude creates it.
-  }
+  const realDir = (dir: string): string => {
+    try {
+      return fs.realpathSync(dir);
+    } catch {
+      // Directory doesn't exist yet (brand-new machine) — fall through with
+      // the unresolved path so the watcher attaches when Claude creates it.
+      return dir;
+    }
+  };
+  const claudeDir = realDir(CLAUDE_DIR);
+  const fileIn = (file: string): vscode.RelativePattern =>
+    new vscode.RelativePattern(
+      vscode.Uri.file(realDir(path.dirname(file))),
+      path.basename(file),
+    );
 
   const watchPatterns = [
-    new vscode.RelativePattern(vscode.Uri.file(home), ".claude.json"),
-    new vscode.RelativePattern(
-      vscode.Uri.file(claudeDir),
-      "{settings.json,stats-cache.json,.credentials.json}",
-    ),
+    fileIn(CLAUDE_JSON_FILE),
+    new vscode.RelativePattern(vscode.Uri.file(claudeDir), "{settings.json,stats-cache.json}"),
+    fileIn(CREDENTIALS_FILE),
   ];
 
   // Also watch workspace-scoped settings if a workspace is open
@@ -181,9 +198,12 @@ export function createWatchers(ctx: WatcherContext): vscode.Disposable {
 
   const onAccountChange = (uri: vscode.Uri): void => {
     const name = path.basename(uri.fsPath);
-    if (name === ".claude.json") clearClaudeJsonCache();
-    if ((name === ".credentials.json" || name === ".claude.json") && !profileSyncTimer) {
-      profileSyncAttempts = 0;
+    const loginFile = name === path.basename(CREDENTIALS_FILE) || name === path.basename(CLAUDE_JSON_FILE);
+    if (name === path.basename(CLAUDE_JSON_FILE)) clearClaudeJsonCache();
+    // Only login files can change whose tokens are live; settings and stats
+    // events just refresh the display below.
+    if (loginFile) {
+      if (profileSyncTimer) clearTimeout(profileSyncTimer);
       profileSyncTimer = setTimeout(tryProfileSync, 200);
     }
     if (accountReparseTimer) clearTimeout(accountReparseTimer);
@@ -318,7 +338,7 @@ export function createWatchers(ctx: WatcherContext): vscode.Disposable {
   const fullSessionsReparse = async (): Promise<void> => {
     const wv = ctx.getWebview();
     if (!wv) return;
-    const parsed = await parseSessionsAsync(loadState().renames);
+    const parsed = await parseSessionsAsync(loadRenames());
     if (!ctx.getWebview()) return;
     ctx.setSessions(parsed);
     ctx.postWorkspacePath();
@@ -327,7 +347,6 @@ export function createWatchers(ctx: WatcherContext): vscode.Disposable {
       data: groupSessions(ctx.getSessions()),
       stats: getStats(ctx.getSessions()),
     });
-    wv.postMessage({ type: "projects", data: getUniqueProjects(ctx.getSessions()) });
     wv.postMessage({ type: "tempSessions", ids: getTempSessionIds() });
     const warning = getLastParseWarning();
     if (warning) wv.postMessage({ type: "error", message: warning });
@@ -359,7 +378,7 @@ export function createWatchers(ctx: WatcherContext): vscode.Disposable {
         // changed file — and merge into the cached list. Sibling
         // sessions keep their cached meta — the whole point of the
         // smart watcher.
-        const renames = loadState().renames;
+        const renames = loadRenames();
         const changedIds = transcriptPaths
           .map(sessionIdFromTranscriptPath)
           .filter((id): id is string => id !== null);
@@ -399,7 +418,6 @@ export function createWatchers(ctx: WatcherContext): vscode.Disposable {
           data: groupSessions(sessions),
           stats: getStats(sessions),
         });
-        wv.postMessage({ type: "projects", data: getUniqueProjects(sessions) });
         wv.postMessage({ type: "tempSessions", ids: getTempSessionIds() });
         ctx.buildSearchIndex();
       } catch (err) {
@@ -485,6 +503,23 @@ export function createWatchers(ctx: WatcherContext): vscode.Disposable {
     // also refresh the MCP tab's enabled/disabled state.
     { feature: "mcp", pattern: new vscode.RelativePattern(claudeUri, "settings.json") },
   ];
+  // Plugin installs and marketplace refreshes. Claude Code rewrites the
+  // install registry when `claude plugin install` (or /plugin) finishes, and
+  // the marketplace registry when a catalog refreshes — the moments the
+  // Plugins tab's installed and available lists change. An install also
+  // brings its skills, commands, agents and MCP servers with it, which those
+  // tabs read from the plugin cache, so the registry drives them too.
+  const pluginsUri = vscode.Uri.file(path.join(claudeDir, "plugins"));
+  for (const feature of ["plugins", "skills", "commands", "agents", "mcp"] as const) {
+    configPatterns.push({
+      feature,
+      pattern: new vscode.RelativePattern(pluginsUri, "installed_plugins.json"),
+    });
+  }
+  configPatterns.push({
+    feature: "plugins",
+    pattern: new vscode.RelativePattern(pluginsUri, "known_marketplaces.json"),
+  });
   if (workspace) {
     configPatterns.push(
       { feature: "skills", pattern: new vscode.RelativePattern(workspace, ".claude/skills/**/SKILL.md") },

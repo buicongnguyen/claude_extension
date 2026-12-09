@@ -54,12 +54,16 @@ export async function getProcessAncestors(startPid: number): Promise<ProcessAnce
   try {
     if (process.platform === "win32") {
       // Walk one parent chain in one bounded subprocess. No command-line fields.
+      // Claude waits for this hook before every session start, so the process
+      // table is read in ONE enumeration and walked in memory: a CIM query per
+      // ancestor took ~1.8 s per start here, one enumeration ~0.55 s (L4).
       const store = versionStore().replace(/'/g, "''");
       const script =
+        "$all = @{}; try { foreach ($p in (Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,ExecutablePath,CreationDate -ErrorAction Stop)) { $all[[int]$p.ProcessId] = $p } } catch { }; " +
         `$taskPid = ${startPid}; $seenPids = @{}; $rows = @(); $foundCli = $false; $versionStore = '${store}'; ` +
         `for ($index = 0; $index -lt ${MAX_ANCESTORS} -and $taskPid -gt 0; $index++) { ` +
         "if ($seenPids.ContainsKey($taskPid)) { break }; $seenPids[$taskPid] = $true; " +
-        "try { $item = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $taskPid) -ErrorAction Stop } catch { break }; " +
+        "$item = $all[$taskPid]; " +
         "if (!$item) { break }; $startMs = $null; if ($item.CreationDate) { $startMs = ([DateTimeOffset]$item.CreationDate).ToUnixTimeMilliseconds() }; " +
         "$rows += @{ pid = [int]$item.ProcessId; ppid = [int]$item.ParentProcessId; name = $item.Name; executablePath = $item.ExecutablePath; startedAt = $startMs }; " +
         "if ($foundCli -and $item.Name -match '^(powershell|pwsh|bash|zsh|fish|sh)([.]exe)?$') { break }; " +

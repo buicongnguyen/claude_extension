@@ -1,15 +1,16 @@
 /**
  * Reactive feature state for the sessions webview, plus the pure selectors
- * and the delta-apply helper that drive list rendering.
+ * that drive list rendering.
  *
  * All mutable view state lives in `@preact/signals` so components re-render
  * automatically on change. The derived selectors (`getFiltered`,
- * `getLastSessionGroup`, `getProjects`) are pure functions of the current
+ * `getLastSessionGroup`) are pure functions of the current
  * signal values — they read `.value` and return a fresh array, so calling
  * them from inside a component body subscribes that component to every
  * input signal.
  */
 import { computed, effect, signal } from "@preact/signals";
+import { normPath } from "../../../../core/utils";
 import { getPersisted, setPersisted } from "../../../../webview/persistence";
 import type { DateFilter, View } from "../../../../webview/types";
 import type { Session, SessionDetail, Stats, WorktreeRef } from "../../types";
@@ -27,10 +28,10 @@ import {
   buildWorktreeOptions,
   currentRepoRoot,
   hasWorktrees,
+  isKept,
   listBranches,
   matchesProject,
   matchesScope,
-  orderProjects,
 } from "../lib";
 
 // Re-export the option types so consumers can keep importing them from the
@@ -55,10 +56,12 @@ export const sessionsSignal = signal<Session[]>([]);
 export const statsSignal = signal<Stats>(EMPTY_STATS);
 /** Pinned session IDs from persisted user state. */
 export const pinnedSignal = signal<Set<string>>(new Set());
-/** Deleted (hidden) session IDs from persisted user state. */
-export const deletedSignal = signal<Set<string>>(new Set());
 /** Session IDs the user archived, from the host's userState message. */
 export const archivedSignal = signal<Set<string>>(new Set());
+/** Session ID -> folder name, for sessions the user filed into a folder. */
+export const foldersSignal = signal<Map<string, string>>(new Map());
+/** Every folder the user made, empty ones included, sorted for display. */
+export const folderNamesSignal = signal<string[]>([]);
 /** When on, the list shows the archive instead of the live sessions. */
 export const showArchivedSignal = signal(false);
 /** Currently open detail, or null when on the list. */
@@ -128,7 +131,13 @@ export const worktreesSignal = signal<WorktreeMap>({});
 
 /** Workspace folder path, used to derive the current project name. */
 export const workspacePathSignal = signal<string>("");
-/** Lowercased current project name derived from the workspace path. */
+/**
+ * True once the host has posted the workspace path. Separates "not told yet"
+ * (show everything rather than an empty list) from "told: no folder open"
+ * (This Project matches nothing — another project's sessions are not this one).
+ */
+export const workspaceResolvedSignal = signal<boolean>(false);
+/** projectKey of the open workspace (`normPath` of its path); "" when none. */
 export const currentProjectSignal = signal<string>("");
 /** Current git branch of the workspace ("" = unknown / no repo). */
 export const currentBranchSignal = signal<string>("");
@@ -142,33 +151,33 @@ export const selectionSignal = signal<Set<string>>(new Set());
 export const restoreCountSignal = signal<number>(4);
 
 /**
- * Section labels the user has collapsed in the list. Keyed by label rather than
- * by index so the choice survives new sessions arriving, a re-filter, and the
- * day ladder re-bucketing overnight.
+ * Section keys the user has collapsed in the list (see `Row` for how a key is
+ * derived). Keyed by section rather than by index so the choice survives new
+ * sessions arriving, a re-filter, and the day ladder re-bucketing overnight.
  */
 export const collapsedGroupsSignal = signal<Set<string>>(new Set());
 
 /** Collapse or expand one list section. */
-export function toggleGroupCollapsed(label: string): void {
+export function toggleGroupCollapsed(key: string): void {
   const next = new Set(collapsedGroupsSignal.value);
-  if (!next.delete(label)) next.add(label);
+  if (!next.delete(key)) next.add(key);
   collapsedGroupsSignal.value = next;
 }
 
 /**
  * Collapse or expand every section at once.
  *
- * Takes the labels explicitly rather than reading the rows itself: only the
- * sections currently on screen should be touched, and a label the filters have
+ * Takes the keys explicitly rather than reading the rows itself: only the
+ * sections currently on screen should be touched, and a section the filters have
  * hidden must keep whatever state the user last gave it. Collapsing everything
  * while a filter is narrow would otherwise silently collapse sections the user
  * cannot even see, and they would find them folded when the filter cleared.
  */
-export function setGroupsCollapsed(labels: readonly string[], collapsed: boolean): void {
+export function setGroupsCollapsed(keys: readonly string[], collapsed: boolean): void {
   const next = new Set(collapsedGroupsSignal.value);
-  for (const label of labels) {
-    if (collapsed) next.add(label);
-    else next.delete(label);
+  for (const key of keys) {
+    if (collapsed) next.add(key);
+    else next.delete(key);
   }
   collapsedGroupsSignal.value = next;
 }
@@ -210,18 +219,19 @@ export const currentRepoRootSignal = computed<string | null>(() =>
 // ── Setters with derived side effects ──
 
 /**
- * Set the workspace path and derive the (lowercased) current project name.
- * When no workspace is open the derived name is empty and getFiltered shows
- * all sessions — the filter selection itself is left untouched.
+ * Set the workspace path and derive the current project key.
+ * When no workspace is open the derived name is empty and "This Project"
+ * matches nothing — the filter selection itself is left untouched.
  */
 export function setWorkspacePath(p: string): void {
   workspacePathSignal.value = p;
-  const tail = p.replace(/\\/g, "/").split("/").filter(Boolean).pop() || "";
-  currentProjectSignal.value = tail.toLowerCase();
-  // Do NOT mutate filterProjectSignal here. getFiltered already shows every
-  // session when currentProject is empty (it narrows only when a project is
-  // known), so an unresolved/empty workspace needs no filter change. Flipping
-  // "current" -> "all" would be captured by the persistence effect and
+  workspaceResolvedSignal.value = true;
+  // Same normalisation the host applies to Session.projectKey, so a session
+  // is this project only when it ran in this exact folder.
+  currentProjectSignal.value = p ? normPath(p) : "";
+  // Do NOT mutate filterProjectSignal here. An empty workspace needs no
+  // filter change: "This Project" simply matches nothing until a folder
+  // arrives. Flipping "current" -> "all" would be captured by the persistence effect and
   // durably corrupt the user's "This Project" choice on the common cold-start
   // race where workspaceFolders reads empty for one tick before resolving.
 }
@@ -231,14 +241,21 @@ export function setPinned(ids: string[]): void {
   pinnedSignal.value = new Set(ids);
 }
 
-/** Replace deleted ids from a host userState message. */
-export function setDeleted(ids: string[]): void {
-  deletedSignal.value = new Set(ids);
-}
-
 /** Replace archived ids from a host userState message. */
 export function setArchived(ids: string[]): void {
   archivedSignal.value = new Set(ids);
+}
+
+/** Replace folder assignments from a host userState message. */
+export function setFolders(folders: Record<string, string>): void {
+  foldersSignal.value = new Map(Object.entries(folders));
+}
+
+/** Replace the folder list from a host userState message. */
+export function setFolderNames(names: string[]): void {
+  folderNamesSignal.value = [...names].sort((a, b) =>
+    a.localeCompare(b, undefined, { sensitivity: "base" }),
+  );
 }
 
 /**
@@ -304,7 +321,6 @@ export function clearSelection(): void {
  */
 export function getFiltered(): Session[] {
   const all = sessionsSignal.value;
-  const deleted = deletedSignal.value;
   const pinned = pinnedSignal.value;
   const project = filterProjectSignal.value;
   const currentProject = currentProjectSignal.value;
@@ -319,7 +335,8 @@ export function getFiltered(): Session[] {
   // Project / date / branch / worktree all live in `matchesScope`, which the
   // filter dropdowns read too. Keeping one definition is what stops the
   // counts in those dropdowns from describing a different list than this one.
-  let list = all.filter((s) => matchesScope(s, currentScope()));
+  const scope = currentScope();
+  let list = all.filter((s) => matchesScope(s, scope));
 
   if (query) {
     const hits = ft.query === query ? ft.ids : null;
@@ -335,13 +352,14 @@ export function getFiltered(): Session[] {
     return b.endTime - a.endTime;
   });
 
-  // The "recent" view caps to the 20 newest non-pinned rows — but only when
-  // NOT searching. A search that silently dropped the 21st+ match reads as
-  // "search can't find it"; an active query must surface every match.
+  // The "recent" view caps to the 20 newest rows the user did not keep
+  // (pinned or filed rows always stay) — but only when NOT searching. A search
+  // that silently dropped the 21st+ match reads as "search can't find it"; an
+  // active query must surface every match.
   if (date === "recent" && !query) {
-    const pin = list.filter((s) => pinned.has(s.id));
-    const rest = list.filter((s) => !pinned.has(s.id)).slice(0, 20);
-    return [...pin, ...rest];
+    const kept = list.filter((s) => isKept(s.id, scope));
+    const rest = list.filter((s) => !isKept(s.id, scope)).slice(0, 20);
+    return [...kept, ...rest];
   }
 
   return list;
@@ -353,12 +371,13 @@ export function getFiltered(): Session[] {
  */
 export function currentScope(): FilterScope {
   return {
-    deleted: deletedSignal.value,
     pinned: pinnedSignal.value,
+    folders: foldersSignal.value,
     archived: archivedSignal.value,
     showArchived: showArchivedSignal.value,
     project: filterProjectSignal.value,
     currentProject: currentProjectSignal.value,
+    workspaceResolved: workspaceResolvedSignal.value,
     date: filterDateSignal.value,
     branch: filterBranchSignal.value,
     worktree: filterWorktreeSignal.value,
@@ -385,16 +404,19 @@ export function currentScope(): FilterScope {
  * excluded sibling-worktree sessions the list was showing.
  */
 export function getLastSessionGroup(): Session[] {
-  const deleted = deletedSignal.value;
   const currentProject = currentProjectSignal.value;
   const repoRoot = currentRepoRootSignal.value;
   const worktrees = worktreesSignal.value;
 
-  let candidates = sessionsSignal.value.filter((s) => !deleted.has(s.id));
+  let candidates = sessionsSignal.value;
   if (repoRoot) {
     candidates = candidates.filter((s) => worktrees[s.id]?.repoRoot === repoRoot);
   } else if (currentProject) {
     candidates = candidates.filter((s) => s.projectKey === currentProject);
+  } else if (workspaceResolvedSignal.value) {
+    // No folder open: restoring another project's terminals is not "this
+    // project". The host reports the empty group as "nothing to restore".
+    candidates = [];
   }
 
   return candidates
@@ -405,20 +427,12 @@ export function getLastSessionGroup(): Session[] {
 }
 
 /**
- * All project names, current project first, then by most recent activity.
- * Thin signal-reading wrapper over the pure `orderProjects` lib helper.
- */
-export function getProjects(): string[] {
-  return orderProjects(sessionsSignal.value, deletedSignal.value, currentProjectSignal.value);
-}
-
-/**
- * Distinct branch names present in the (deletion-filtered) session list,
- * sorted alphabetically with the "(no branch)" sentinel last. Thin
+ * Distinct branch names present in the session list, sorted
+ * alphabetically with the "(no branch)" sentinel last. Thin
  * signal-reading wrapper over the pure `listBranches` lib helper.
  */
 export function getBranches(): string[] {
-  return listBranches(sessionsSignal.value, deletedSignal.value);
+  return listBranches(sessionsSignal.value);
 }
 
 /**
@@ -446,7 +460,7 @@ export function getWorktreeOptions(): WorktreeOption[] {
  * hide-when-nothing-to-filter rule).
  */
 export function hasWorktreeSessions(): boolean {
-  return hasWorktrees(sessionsSignal.value, deletedSignal.value, worktreesSignal.value);
+  return hasWorktrees(sessionsSignal.value, worktreesSignal.value);
 }
 
 /**
@@ -485,15 +499,21 @@ export const rowsSignal = computed<Row[]>(() => {
   // `now` comes from the clock here rather than being threaded through: the
   // list re-derives on every session/filter change anyway, so the day buckets
   // refresh on the next interaction after midnight.
-  return buildRows(list, pinnedSignal.value, collapsedGroupsSignal.value, Date.now());
+  return buildRows(
+    list,
+    pinnedSignal.value,
+    collapsedGroupsSignal.value,
+    Date.now(),
+    foldersSignal.value,
+  );
 });
 
 /** Reactive count of the filtered list — handy for headers. */
 export const filteredCount = computed(() => filteredSignal.value.length);
 
-/** Labels of the sections currently on screen, in display order. */
-export const groupLabelsSignal = computed<string[]>(() =>
-  rowsSignal.value.flatMap((r) => (r.kind === "header" ? [r.label] : [])),
+/** Keys of the sections currently on screen, in display order. */
+export const groupKeysSignal = computed<string[]>(() =>
+  rowsSignal.value.flatMap((r) => (r.kind === "header" ? [r.key] : [])),
 );
 
 /**
@@ -502,35 +522,11 @@ export const groupLabelsSignal = computed<string[]>(() =>
  * to unfold, and the control hides in that case anyway.
  */
 export const allGroupsCollapsed = computed<boolean>(() => {
-  const labels = groupLabelsSignal.value;
-  if (labels.length === 0) return false;
+  const keys = groupKeysSignal.value;
+  if (keys.length === 0) return false;
   const collapsed = collapsedGroupsSignal.value;
-  return labels.every((l) => collapsed.has(l));
+  return keys.every((k) => collapsed.has(k));
 });
-
-// ── Delta application ──
-
-/** Shape of a `sessions.delta` payload: incremental list mutations. */
-export interface SessionsDelta {
-  added?: Session[];
-  updated?: Session[];
-  removed?: string[];
-}
-
-/**
- * Apply an incremental delta to a session list, returning a NEW array
- * (never mutates the input) so a signal assignment triggers re-render.
- * Updates replace by id; additions append; removals drop by id. Unknown
- * updates are treated as additions so an out-of-order delta never loses
- * data.
- */
-export function applyDelta(list: Session[], delta: SessionsDelta): Session[] {
-  const byId = new Map(list.map((s) => [s.id, s]));
-  for (const s of delta.updated ?? []) byId.set(s.id, s);
-  for (const s of delta.added ?? []) byId.set(s.id, s);
-  for (const id of delta.removed ?? []) byId.delete(id);
-  return [...byId.values()];
-}
 
 // ── Filter persistence ──
 //
@@ -693,8 +689,9 @@ export function _resetSessionsSignals(): void {
   sessionsSignal.value = [];
   statsSignal.value = EMPTY_STATS;
   pinnedSignal.value = new Set();
-  deletedSignal.value = new Set();
   archivedSignal.value = new Set();
+  foldersSignal.value = new Map();
+  folderNamesSignal.value = [];
   showArchivedSignal.value = false;
   detailSignal.value = null;
   detailLoadingSignal.value = false;
@@ -710,6 +707,7 @@ export function _resetSessionsSignals(): void {
   filterWorktreeSignal.value = "all";
   worktreesSignal.value = {};
   workspacePathSignal.value = "";
+  workspaceResolvedSignal.value = false;
   currentProjectSignal.value = "";
   currentBranchSignal.value = "";
   bulkModeSignal.value = false;

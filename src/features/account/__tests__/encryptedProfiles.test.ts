@@ -7,12 +7,17 @@ const fixture = vi.hoisted(() => {
   const p = require("path") as typeof import("path");
   const o = require("os") as typeof import("os");
   const home = f.mkdtempSync(p.join(o.tmpdir(), "manager-encrypted-profiles-"));
-  return { home, claude: p.join(home, ".claude"), vault: p.join(home, "vault") };
+  return { home, claude: p.join(home, ".claude"), vault: p.join(home, "vault"), json: p.join(home, ".claude.json") };
 });
 vi.mock("fs", async (importOriginal) => ({ ...(await importOriginal<typeof import("fs")>()) }));
 vi.mock("os", async (importOriginal) => ({ ...(await importOriginal<typeof import("os")>()), homedir: () => fixture.home }));
-vi.mock("../../../core/config", () => ({ CLAUDE_DIR: fixture.claude }));
-import { closeProfileVault, initializeProfileVault, readProfileFile } from "../profileVault";
+vi.mock("../../../core/config", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../core/config")>()),
+  CLAUDE_DIR: fixture.claude,
+  SECURE_STORAGE_DIR: fixture.claude,
+  CLAUDE_JSON_FILE: fixture.json,
+}));
+import { closeProfileVault, initializeProfileVault } from "../profileVault";
 import { getActiveProfileSlug, listProfiles, readProfileListing, removeProfile, saveProfile, switchProfile, syncActiveProfile } from "../profiles";
 
 import { readAccountSnapshot, SNAPSHOT_FILE } from "../accountSnapshot";
@@ -25,6 +30,14 @@ function login(account: string) {
   fs.writeFileSync(liveConfig, JSON.stringify({ oauthAccount: { accountUuid: account, emailAddress: `${account}@example.test` }, userID: "same-device", projects: { "keep-project": {} } }));
   fs.writeFileSync(liveCredentials, JSON.stringify({ claudeAiOauth: { accessToken: `synthetic-access-${account}`, refreshToken: `synthetic-refresh-${account}`, expiresAt: Date.now() + 3_600_000, subscriptionType: "max" } }));
 }
+function backdate(file: string, msAgo: number) {
+  const when = new Date(Date.now() - msAgo);
+  fs.utimesSync(file, when, when);
+}
+/** A credentials change that has settled past the /login window: a plain refresh. */
+function settle() { backdate(liveConfig, 120_000); backdate(liveCredentials, 60_000); }
+/** Credentials changed seconds after the identity was last written: owner not yet certain. */
+function unsettled() { backdate(liveConfig, 5_000); }
 beforeEach(async () => {
   fs.mkdirSync(fixture.claude, { recursive: true });
   secrets = new Map();
@@ -71,13 +84,14 @@ describe("two accounts using the real encrypted vault", () => {
     const credentials = JSON.parse(fs.readFileSync(liveCredentials, "utf8"));
     credentials.claudeAiOauth.refreshToken = "synthetic-rotated-refresh-bob";
     fs.writeFileSync(liveCredentials, JSON.stringify(credentials));
+    settle();
     expect(switchProfile("account-1").ok).toBe(true);
     expect(switchProfile("account-2").ok).toBe(true);
     expect(fs.readFileSync(liveCredentials, "utf8")).toContain("synthetic-rotated-refresh-bob");
   });
   it("rejects traversal when deleting a saved profile", () => {
     login("alice"); saveProfile("Account 1");
-    expect(() => removeProfile("../.claude")).toThrow("Invalid account profile identifier");
+    expect(removeProfile("../.claude")).toMatchObject({ ok: false, error: "copy-failed" });
     expect(fs.existsSync(liveCredentials)).toBe(true);
   });
   it("refuses switching while Claude's credential refresh lock is held", () => {
@@ -90,7 +104,7 @@ describe("two accounts using the real encrypted vault", () => {
     vi.spyOn(Date, "now").mockImplementation(() => { time += 500; return time; });
     vi.spyOn(Atomics, "wait").mockReturnValue("timed-out");
     const result = switchProfile("account-1");
-    expect(result.ok).toBe(false);
+    expect(result).toMatchObject({ ok: false, error: "locked" });
     if (!result.ok) expect(result.detail).toContain("refreshing its credentials");
     expect(fs.readFileSync(liveCredentials, "utf8")).toBe(before);
     expect(fs.existsSync(lock)).toBe(true);
@@ -174,7 +188,7 @@ describe("saved-profile listing diagnostics", () => {
 });
 
 describe("background snapshot refresh", () => {
-  it("yields to Claude's lock and saves a later rotation without touching the live login", () => {
+  it("saves a settled rotation without waiting on Claude's lock or touching the live login", () => {
     login("alice"); expect(saveProfile("Account 1").ok).toBe(true);
     const saved = path.join(fixture.vault, "account-1", SNAPSHOT_FILE);
     const before = fs.readFileSync(saved, "utf8");
@@ -185,13 +199,17 @@ describe("background snapshot refresh", () => {
     const lock = path.join(fixture.claude, ".oauth_refresh.lock");
     fs.mkdirSync(lock);
     const wait = vi.spyOn(Atomics, "wait").mockImplementation(() => { throw Error("background lock wait"); });
-    expect(syncActiveProfile()).toBeNull();
-    expect(wait).not.toHaveBeenCalled();
+    // Seconds old: the owner is not yet certain, so nothing is written.
+    unsettled();
+    expect(syncActiveProfile()).toMatchObject({ kind: "deferred" });
     expect(fs.readFileSync(saved, "utf8")).toBe(before);
+    // Settled: the sync writes only the vault, so a held refresh lock never starves it.
+    settle();
+    expect(syncActiveProfile()).toEqual({ kind: "synced", slug: "account-1" });
+    expect(wait).not.toHaveBeenCalled();
     expect(fs.existsSync(lock)).toBe(true);
     wait.mockRestore();
     fs.rmdirSync(lock);
-    expect(syncActiveProfile()).toBe("account-1");
     expect(readAccountSnapshot(path.join(fixture.vault, "account-1")).credsRaw).toBe(liveBefore);
     expect(fs.readFileSync(liveCredentials, "utf8")).toBe(liveBefore);
   });
@@ -203,8 +221,9 @@ describe("background snapshot refresh", () => {
     creds.claudeAiOauth.accessToken = "synthetic-other-access";
     creds.claudeAiOauth.refreshToken = "synthetic-other-refresh";
     fs.writeFileSync(liveCredentials, JSON.stringify(creds));
+    unsettled();
     const mkdir = vi.spyOn(fs, "mkdirSync");
-    expect(syncActiveProfile()).toBeNull();
+    expect(syncActiveProfile()).toMatchObject({ kind: "deferred" });
     expect(mkdir).not.toHaveBeenCalled();
     expect(fs.readFileSync(saved, "utf8")).toBe(before);
   });
@@ -238,8 +257,9 @@ it("does not use metadata repair to bypass protection for changed credentials", 
   changed.claudeAiOauth.accessToken = "synthetic-unknown-access";
   changed.claudeAiOauth.refreshToken = "synthetic-unknown-refresh";
   fs.writeFileSync(liveCredentials, JSON.stringify(changed));
+  unsettled();
   const before = ["account-1", "account-2"].map(slug => fs.readFileSync(path.join(fixture.vault, slug, SNAPSHOT_FILE), "utf8"));
-  expect(switchProfile("account-2").ok).toBe(false);
+  expect(switchProfile("account-2")).toMatchObject({ ok: false, error: "identity-settling" });
   expect(["account-1", "account-2"].map(slug => fs.readFileSync(path.join(fixture.vault, slug, SNAPSHOT_FILE), "utf8"))).toEqual(before);
   expect(fs.readFileSync(liveConfig, "utf8")).toBe(staleConfig);
   expect(fs.readFileSync(liveCredentials, "utf8")).toBe(JSON.stringify(changed));

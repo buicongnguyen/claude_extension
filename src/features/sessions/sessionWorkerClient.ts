@@ -2,11 +2,12 @@ import { isAccountFocusedMode } from "../../core/workloadPolicy";
 /** One bounded worker and bounded queue per extension host. Failure never falls back to host parsing. */
 import { Worker } from "node:worker_threads";
 import * as path from "node:path";
+import type { DetailMode } from "../../shared/protocol/messages";
 import type { Session, SessionDetail } from "./types";
 export type WorkerRequest =
   | { kind: "parse"; renames: Record<string, string>; clear?: boolean }
   | { kind: "batch"; ids: string[]; renames: Record<string, string> }
-  | { kind: "detail"; sessionId: string; session?: Session; mode: "first" | "last"; query?: string }
+  | { kind: "detail"; sessionId: string; session?: Session; mode: DetailMode; query?: string }
   | { kind: "index"; files: { id: string; path: string }[] }
   | { kind: "search"; query: string };
 interface Job { request: WorkerRequest; promise: Promise<any>; resolve: (data: any) => void; reject: (error: Error) => void; id: number }
@@ -35,10 +36,17 @@ function pump(): void {
       const current = worker;
       current.on("message", response => {
         if (worker !== current || !active || response.id !== active.id) return;
-        if (!response.ok) { fail(); return; }
         if (timer) clearTimeout(timer); timer = undefined;
-        warning = typeof response.warning === "string" ? response.warning : null;
-        const job = active; active = undefined; job.resolve(response.data); pump();
+        const job = active; active = undefined;
+        // A request that threw (one unreadable transcript) fails alone. The
+        // worker caught it and is healthy; tearing it down rejected every
+        // queued request and stopped all loading until a reload (S3).
+        if (!response.ok) job.reject(new Error("This conversation could not be loaded. Other conversations are unaffected."));
+        else {
+          warning = typeof response.warning === "string" ? response.warning : null;
+          job.resolve(response.data);
+        }
+        pump();
       });
       current.on("error", () => { if (worker === current) fail(); });
       current.on("exit", () => { if (worker === current) fail(); });
@@ -63,6 +71,6 @@ function request<T>(input: WorkerRequest): Promise<T> {
 }
 export const parseSessionsAsync = (renames: Record<string, string> = {}, clear = false) => request<Session[]>({ kind: "parse", renames, clear });
 export const reparseSessionsBatchAsync = (ids: string[], renames: Record<string, string> = {}) => request<Map<string, Session | null>>({ kind: "batch", ids, renames });
-export const parseSessionDetailAsync = (sessionId: string, session?: Session, mode: "first" | "last" = "last", query?: string) => request<SessionDetail | null>({ kind: "detail", sessionId, session, mode, query });
+export const parseSessionDetailAsync = (sessionId: string, session?: Session, mode: DetailMode = "last", query?: string) => request<SessionDetail | null>({ kind: "detail", sessionId, session, mode, query });
 export const indexSessionsAsync = (files: { id: string; path: string }[]) => request<void>({ kind: "index", files });
 export const searchContentAsync = (query: string) => request<string[]>({ kind: "search", query });

@@ -33,15 +33,25 @@ describe("config signals", () => {
   });
 
   it("toggles a section on and off", () => {
-    expect(isSectionCollapsed("permissions")).toBe(false);
-    toggleSection("permissions");
-    expect(isSectionCollapsed("permissions")).toBe(true);
+    expect(isSectionCollapsed("model")).toBe(false);
+    toggleSection("model");
+    expect(isSectionCollapsed("model")).toBe(true);
     // Ids are namespaced per tab so Config and Account cannot fold each
     // other's sections through the one shared store.
-    expect(collapsedSections.value.has("config:permissions")).toBe(true);
-    expect(collapsedSections.value.has("permissions")).toBe(false);
-    toggleSection("permissions");
+    expect(collapsedSections.value.has("config:model")).toBe(true);
+    expect(collapsedSections.value.has("model")).toBe(false);
+    toggleSection("model");
+    expect(isSectionCollapsed("model")).toBe(false);
+  });
+
+  it("opens on model and permissions, with every other section folded", () => {
+    expect(isSectionCollapsed("model")).toBe(false);
     expect(isSectionCollapsed("permissions")).toBe(false);
+    for (const id of ["context", "git", "interface", "tabs", "history", "backup"]) {
+      expect(isSectionCollapsed(id), id).toBe(true);
+    }
+    toggleSection("backup");
+    expect(isSectionCollapsed("backup")).toBe(false);
   });
 
   it("_resetConfigState clears everything", () => {
@@ -50,7 +60,7 @@ describe("config signals", () => {
     configError.value = "boom";
     permissionScope.value = "local";
     permissionSearch.value = "x";
-    toggleSection("snapshots");
+    toggleSection("history");
     _resetConfigState();
     expect(collapsedSections.value.size).toBe(0);
     expect(configData.value).toBeNull();

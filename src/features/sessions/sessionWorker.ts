@@ -6,6 +6,7 @@ import { clearMetaCaches } from "./metaParser";
 import { clearPendingCache } from "./liveSessions";
 import { indexSession, pruneIndex, clearIndex, searchContent } from "./searchIndex";
 import type { WorkerRequest } from "./sessionWorkerClient";
+import { boundSessionsForTransfer } from "./sessionTransferBudget";
 parentPort?.on("message", async (request: WorkerRequest & { id: number }) => {
   try {
     let data: unknown;
@@ -20,18 +21,8 @@ parentPort?.on("message", async (request: WorkerRequest & { id: number }) => {
       data = null;
     } else data = await searchContent(request.query);
     if (request.kind === "parse" || request.kind === "batch") {
-      let remaining = 4 * 1024 * 1024;
       const sessions: Array<import("./types").Session | null> = data instanceof Map ? [...data.values()] : data as import("./types").Session[];
-      for (const session of sessions) {
-        if (!session) continue;
-        session.name = session.name.slice(0, 512);
-        session.searchHaystack = session.searchHaystack.slice(0, Math.min(16 * 1024, remaining));
-        remaining -= session.searchHaystack.length;
-        session.prompts = session.prompts.slice(0, 1000).flatMap(prompt => {
-          const text = prompt.slice(0, Math.min(1024, remaining)); remaining -= text.length;
-          return text ? [text] : [];
-        });
-      }
+      boundSessionsForTransfer(sessions);
     }
     parentPort?.postMessage({ id: request.id, ok: true, data, warning: getLastParseWarning() });
   } catch { parentPort?.postMessage({ id: request.id, ok: false }); }

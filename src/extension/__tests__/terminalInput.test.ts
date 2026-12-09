@@ -12,9 +12,11 @@ describe("personal terminal input safety", () => {
     const term = { sendText, show: vi.fn() } as unknown as vscode.Terminal;
     const input = "Write-Output 'synthetic-marker'\nWrite-Output 'second-line'";
     await launchClaudeWithInput(term, input);
-    vi.advanceTimersByTime(1800);
+    // The mock shell is zsh: runInTerminal waits the 5 s integration timeout
+    // plus its 500 ms margin before sending `claude` without integration.
+    vi.advanceTimersByTime(5499);
     expect(sendText).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(700);
+    vi.advanceTimersByTime(1);
     expect(sendText.mock.calls).toEqual([["claude"]]);
     vi.advanceTimersByTime(30_000);
     expect(sendText.mock.calls).toEqual([["claude"]]);

@@ -189,6 +189,7 @@ describe("ProfileView", () => {
             subscriptionType: "pro",
             savedAt: "",
             tokenExpiresAt: 0,
+            refreshTokenExpiresAt: 0,
             credentialsHash: "",
             userID: "",
             accountUuid: "",
@@ -233,7 +234,7 @@ describe("saved login freshness", () => {
     expect(api.launchSlash).not.toHaveBeenCalled();
   });
   it("shows the six-hour reminder for inactive profiles only", () => {
-    const profile = { slug: "other", label: "Other account", email: "", organizationName: "", subscriptionType: "", savedAt: "2020-01-01T00:00:00Z", tokenExpiresAt: 0, credentialsHash: "", userID: "", accountUuid: "" };
+    const profile = { slug: "other", label: "Other account", email: "", organizationName: "", subscriptionType: "", savedAt: "2020-01-01T00:00:00Z", tokenExpiresAt: 0, refreshTokenExpiresAt: 0, credentialsHash: "", userID: "", accountUuid: "" };
     const view = render(h(ProfileView, { data: makeData({}, { savedProfiles: [profile] }), api: stubApi() }));
     expect(screen.getByRole("status").textContent).toContain("Other account");
     expect(screen.getByRole("status").textContent).toContain("Last saved:");

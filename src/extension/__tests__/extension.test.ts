@@ -4,14 +4,45 @@ import * as vscode from "vscode";
 import { _fireConfigChange, _resetListeners, _setVersion } from "../../__mocks__/vscode";
 import { ClaudeSessionViewProvider } from "../../features/sessions/viewProvider";
 import { activate } from "../extension";
+import { auditAccountEvent } from "../../features/account/accountAudit";
 
 vi.mock("../../features/account/accountAudit", () => ({
   initializeAccountAudit: vi.fn(), closeAccountAudit: vi.fn(), auditAccountEvent: vi.fn(),
   safeAccountErrorCode: () => "unknown", withAccountAudit: (_action: string, work: () => unknown) => work(),
   readAccountAuditLog: () => "",
 }));
-vi.mock("../../features/account/profileVault", () => ({ initializeProfileVault: async () => {}, closeProfileVault: () => {} }));
-vi.mock("../../features/account/liveSwitch", () => ({ recoverPendingSwitch: () => ({ ok: true }) }));
+// The vault never touches real SecretStorage; a test can make it fail to unlock.
+const vault = vi.hoisted(() => ({ failWith: null as Error | null }));
+vi.mock("../../features/account/profileVault", () => ({
+  initializeProfileVault: async () => { if (vault.failWith) throw vault.failWith; },
+  closeProfileVault: () => {},
+}));
+// Stubbed so the import command never touches the real ~/.claude.json;
+// the importer's own behaviour is covered in features/brain/__tests__.
+const brainImport = vi.hoisted(() => ({
+  summary: { written: [], overwritten: [], skipped: [], mergedMcpServers: [], warnings: [] } as {
+    written: string[];
+    overwritten: string[];
+    skipped: string[];
+    mergedMcpServers: string[];
+    warnings: string[];
+  },
+}));
+vi.mock("../../features/brain/importer", () => ({
+  readManifest: () => ({ sections: ["global"] }),
+  previewConflicts: () => ({ overwrites: [], mcpReplacements: [] }),
+  importBrain: () => brainImport.summary,
+}));
+vi.mock("fs", async (importOriginal) => {
+  const actual = (await importOriginal()) as typeof import("fs");
+  return {
+    ...actual,
+    readFileSync: (p: unknown, ...rest: unknown[]) =>
+      p === "/picked/brain.zip"
+        ? Buffer.from("zip")
+        : (actual.readFileSync as (...a: unknown[]) => unknown)(p, ...rest),
+  };
+});
 
 interface FakeContext {
   globalStorageUri: { fsPath: string };
@@ -61,6 +92,22 @@ describe("activate", () => {
     expect(refreshSpy).toHaveBeenCalledTimes(1);
   });
 
+  it("asks for a reload when claudeCode.environmentVariables moves the config dir", async () => {
+    vi.spyOn(ClaudeSessionViewProvider.prototype, "refreshSettings").mockImplementation(() => {});
+    const ask = vi.spyOn(vscode.window, "showInformationMessage").mockResolvedValue(undefined as never);
+
+    await activate(makeContext() as unknown as vscode.ExtensionContext);
+    vi.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
+      get: (key: string, defaultValue?: unknown) =>
+        key === "environmentVariables" ? [{ name: "CLAUDE_CONFIG_DIR", value: process.platform === "win32" ? "C:\\moved" : "/moved" }] : defaultValue,
+      inspect: () => undefined,
+    } as unknown as ReturnType<typeof vscode.workspace.getConfiguration>);
+    _fireConfigChange("claudeCode.environmentVariables");
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(ask).toHaveBeenCalledWith(expect.stringContaining("config folder changed"), "Reload Window");
+  });
+
   it("does not call refreshSettings for unrelated configuration changes", async () => {
     const refreshSpy = vi
       .spyOn(ClaudeSessionViewProvider.prototype, "refreshSettings")
@@ -104,6 +151,29 @@ describe("activate", () => {
     );
     expect(registerCommandSpy).toHaveBeenCalledWith("claudeManager.showAccountSwitchLog", expect.any(Function));
     expect(createStatusBarSpy).toHaveBeenCalled();
+  });
+
+  it("keeps activating when the account vault cannot be unlocked: logs it and shows an error", async () => {
+    vi.spyOn(ClaudeSessionViewProvider.prototype, "refreshSettings").mockImplementation(() => {});
+    const registerProviderSpy = vi
+      .spyOn(vscode.window, "registerWebviewViewProvider")
+      .mockReturnValue({ dispose: () => {} });
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    vi.mocked(auditAccountEvent).mockClear();
+    vault.failWith = new Error("Account vault key is missing.");
+    try {
+      await expect(activate(makeContext() as unknown as vscode.ExtensionContext)).resolves.toBeUndefined();
+    } finally {
+      vault.failWith = null;
+    }
+    expect(auditAccountEvent).toHaveBeenCalledWith(
+      "operation_failed",
+      expect.objectContaining({ stage: "activation", reason: "unexpected_exception" }),
+    );
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("Account vault key is missing."));
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("everything else keeps working"));
+    // The rest of activation still ran: the panel is registered.
+    expect(registerProviderSpy).toHaveBeenCalledWith("claudeCodeManager.view", expect.anything(), expect.anything());
   });
 });
 
@@ -206,6 +276,44 @@ describe("panel placement", () => {
     }
   });
 
+  it("Show Welcome Tour focuses the panel, then asks the provider for the tour", async () => {
+    const tour = vi
+      .spyOn(ClaudeSessionViewProvider.prototype, "showWelcomeTour")
+      .mockImplementation(() => {});
+    const { executeCommandSpy, registerCommandSpy } = await activateWithSpies();
+    const entry = registerCommandSpy.mock.calls.find((c) => c[0] === "claudeManager.showWelcomeTour");
+    await (entry?.[1] as () => Promise<void>)();
+    expect(executeCommandSpy).toHaveBeenCalledWith("claudeCodeManager.view.focus");
+    expect(tour).toHaveBeenCalledOnce();
+    // Focus first: the tour needs a panel to open in.
+    expect(executeCommandSpy.mock.invocationCallOrder[0]).toBeLessThan(tour.mock.invocationCallOrder[0]);
+  });
+
+  it("Reload focuses the panel, then reloads under the view's progress bar", async () => {
+    const reload = vi
+      .spyOn(ClaudeSessionViewProvider.prototype, "reloadAll")
+      .mockResolvedValue();
+    const progress = vi.spyOn(vscode.window, "withProgress");
+    const { executeCommandSpy, registerCommandSpy } = await activateWithSpies();
+    const entry = registerCommandSpy.mock.calls.find((c) => c[0] === "claudeManager.reload");
+    await (entry?.[1] as () => Promise<void>)();
+    expect(executeCommandSpy).toHaveBeenCalledWith("claudeCodeManager.view.focus");
+    expect(progress).toHaveBeenCalledWith({ location: { viewId: "claudeCodeManager.view" } }, expect.any(Function));
+    expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it("Open Sessions Explorer opens the explorer tab without focusing the sidebar", async () => {
+    const open = vi
+      .spyOn(ClaudeSessionViewProvider.prototype, "openExplorer")
+      .mockImplementation(() => {});
+    const { executeCommandSpy, registerCommandSpy } = await activateWithSpies();
+    // Activation itself runs commands (context keys); only the command's own count.
+    executeCommandSpy.mockClear();
+    runCommand(registerCommandSpy, "claudeManager.openExplorer");
+    expect(open).toHaveBeenCalledOnce();
+    expect(executeCommandSpy).not.toHaveBeenCalled();
+  });
+
   it("falls back to the activity-bar view when no panel is open yet", async () => {
     _setVersion("1.137.0");
     const { executeCommandSpy, registerCommandSpy } = await activateWithSpies();
@@ -224,5 +332,42 @@ describe("panel placement", () => {
 
     runCommand(registerCommandSpy, "claudeManager.open");
     expect(executeCommandSpy).toHaveBeenCalledWith("claudeCodeManager.secondaryView.focus");
+  });
+});
+
+describe("claudeManager.importBrain", () => {
+  it("reports what landed and the MCP merge refusal instead of failing the import", async () => {
+    vi.spyOn(ClaudeSessionViewProvider.prototype, "refreshSettings").mockImplementation(() => {});
+    const registerCommandSpy = vi
+      .spyOn(vscode.commands, "registerCommand")
+      .mockReturnValue({ dispose: () => {} });
+    await activate(makeContext() as unknown as vscode.ExtensionContext);
+    const refusal = "MCP servers were not merged: ~/.claude.json is locked by Claude Code";
+    brainImport.summary = {
+      written: ["/h/.claude/agents/a.md"],
+      overwritten: [],
+      skipped: ["global/mcpServers.json"],
+      mergedMcpServers: [],
+      warnings: [refusal],
+    };
+    vi.spyOn(vscode.window, "showOpenDialog").mockResolvedValue([{ fsPath: "/picked/brain.zip" }] as never);
+    vi.spyOn(vscode.window, "showQuickPick").mockImplementation(async (items) => items as never);
+    // The confirm dialog answers with its action button; the result dialog with "OK".
+    const warn = vi
+      .spyOn(vscode.window, "showWarningMessage")
+      .mockImplementation(async (...args: unknown[]) => args[2] as never);
+    const info = vi.spyOn(vscode.window, "showInformationMessage");
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+
+    const entry = registerCommandSpy.mock.calls.find((c) => c[0] === "claudeManager.importBrain");
+    await (entry?.[1] as () => Promise<void>)();
+
+    expect(error).not.toHaveBeenCalled();
+    expect(info).toHaveBeenCalledWith("Brain import complete — 1 written · 1 skipped.");
+    expect(warn).toHaveBeenLastCalledWith(
+      "Brain import finished with warnings.",
+      { modal: true, detail: refusal },
+      "OK",
+    );
   });
 });

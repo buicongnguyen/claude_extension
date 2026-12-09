@@ -16,6 +16,10 @@ const { CLAUDE_DIR, PROJECTS_DIR, EXPORT_DIR } = vi.hoisted(() => {
   };
 });
 
+// The CLI's title settings live in the user's real ~/.claude; pin the default.
+const cliTitlePolicy = vi.hoisted(() => ({ writesTitle: true, fromRename: true }));
+vi.mock("../cliTitle", () => ({ readCliTitlePolicy: () => cliTitlePolicy }));
+
 vi.mock("../../../core/config", () => ({
   CLAUDE_DIR,
   HISTORY_FILE: path.join(CLAUDE_DIR, "history.jsonl"),
@@ -51,13 +55,19 @@ vi.mock("../../../extension/terminal", async () => {
     "../../../extension/terminal",
   );
   return {
-    createTerminal: () => ({
+    createTerminal: (name?: string, _cwd?: string, sessionId?: string) => ({
+      name,
+      sessionId,
       show: () => {},
       sendText: (t: string) => {
         sentTextCalls.push(t);
       },
     }),
-    runInTerminal: (term: { sendText: (t: string) => void }, cmd: string) => term.sendText(cmd),
+    runInTerminal: (term: { sendText: (t: string) => void }, cmd: string, followUp?: string) => {
+      term.sendText(cmd);
+      if (followUp !== undefined) term.sendText(followUp);
+    },
+    chainCommands: actual.chainCommands,
     validateGitRef: actual.validateGitRef,
   };
 });
@@ -72,12 +82,19 @@ vi.mock("../../../extension/worktrees", () => ({
 }));
 
 import {
+  copyMarkdown,
   exportSessionFile,
   importSessionFile,
   importMultipleSessionFiles,
   resumeSession,
   setSessionStorage,
+  newTempSession,
+  newSession,
+  sessionTabName,
+  newSessionTabName,
+  launchNewChatTerminal,
 } from "../commands";
+import { getTempSessionIds, setEphemeralStorage } from "../ephemeralSession";
 import { writeZip, type ZipEntry } from "../../brain/zip";
 import type { Session } from "../types";
 
@@ -140,6 +157,39 @@ beforeEach(() => {
   // Each test gets a fresh memento by default. Tests that want to assert on
   // the storage state install their own via setSessionStorage().
   setSessionStorage(makeMemento().memento as unknown as import("vscode").Memento);
+});
+
+// ─────────────────────────────────────────────────────────────────────
+// copyMarkdown
+// ─────────────────────────────────────────────────────────────────────
+
+describe("copyMarkdown", () => {
+  it("heads injected records by their source, never as You", async () => {
+    const sess = makeSession();
+    // Origin keys as Claude Code 2.1.287 writes them; text is placeholder.
+    writeSessionFile(
+      sess,
+      [
+        { sessionId: sess.id, type: "user", origin: { kind: "human" }, message: { role: "user", content: "typed prompt" } },
+        { sessionId: sess.id, type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "reply" }] } },
+        { sessionId: sess.id, type: "user", origin: { kind: "task-notification" }, turnOrigin: "task_notification", message: { role: "user", content: "notif" } },
+        { sessionId: sess.id, type: "user", isMeta: true, origin: { kind: "peer" }, turnOrigin: "peer", message: { role: "user", content: "peer msg" } },
+        { sessionId: sess.id, type: "user", isMeta: true, message: { role: "user", content: "skill body" } },
+      ]
+        .map((l) => JSON.stringify(l))
+        .join("\n") + "\n",
+    );
+    const write = vi.spyOn(vscode.env.clipboard, "writeText");
+    expect(await copyMarkdown(sess.id, [sess])).toBe(true);
+    const md = write.mock.calls[0][0];
+    expect(md.match(/^## .+$/gm)).toEqual([
+      "## You",
+      "## Claude",
+      "## Task notification",
+      "## Message from another session",
+      "## Added by Claude Code",
+    ]);
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────
@@ -787,5 +837,88 @@ describe("resumeSession — malicious branch name", () => {
       expect(t).not.toContain('"');
       expect(t).not.toContain("rm -rf");
     }
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────
+// newTempSession
+// ─────────────────────────────────────────────────────────────────────
+
+describe("newTempSession", () => {
+  it("launches claude pinned to the session id the cleanup will delete", async () => {
+    mockedWorkspaceOverride = EXPORT_DIR;
+    setEphemeralStorage(makeMemento().memento as unknown as import("vscode").Memento);
+
+    await newTempSession();
+
+    const ids = getTempSessionIds();
+    expect(ids).toHaveLength(1);
+    expect(sentTextCalls).toEqual([`claude --session-id ${ids[0]}`]);
+  });
+
+  it("refuses without a workspace and launches nothing", async () => {
+    mockedWorkspaceOverride = "";
+    const warn = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue(undefined);
+
+    await newTempSession();
+
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("Open a folder first"));
+    expect(sentTextCalls).toHaveLength(0);
+  });
+});
+
+describe("newSession", () => {
+  it("launches claude pinned to a fresh session id", async () => {
+    sentTextCalls.length = 0;
+    await newSession();
+    expect(sentTextCalls).toHaveLength(1);
+    expect(sentTextCalls[0]).toMatch(/^claude --session-id [0-9a-f-]{36}$/);
+  });
+});
+
+describe("launchNewChatTerminal", () => {
+  // Personal fork: the prompt is never typed in on a readiness guess (it
+  // could land in the shell); the user is offered a copy to paste instead.
+  it("launches claude alone and offers the prompt as a copy", async () => {
+    sentTextCalls.length = 0;
+    const info = vi.spyOn(vscode.window, "showInformationMessage").mockResolvedValue("Copy input" as never);
+    const write = vi.spyOn(vscode.env.clipboard, "writeText");
+    launchNewChatTerminal("ask", "explain this repo");
+    expect(sentTextCalls).toHaveLength(1);
+    expect(sentTextCalls[0]).toMatch(/^claude --session-id [0-9a-f-]{36}$/);
+    await vi.waitFor(() => expect(write).toHaveBeenCalledWith("explain this repo"));
+    expect(info).toHaveBeenCalledWith(expect.any(String), "Copy input");
+  });
+});
+
+describe("terminal tab names", () => {
+  const writes = { writesTitle: true, fromRename: true };
+  const sess = (over: Partial<Session>): Session =>
+    ({ id: "abcdef12-0000", name: "Parser rewrite", ...over }) as Session;
+
+  it("follows the CLI's title when the name is one of its titles", () => {
+    expect(sessionTabName(sess({ nameSource: "ai-title" }), "abcdef12-0000", writes)).toBeUndefined();
+    expect(sessionTabName(sess({ nameSource: "custom-title" }), "abcdef12-0000", writes)).toBeUndefined();
+  });
+
+  it("keeps a fixed name the CLI does not know", () => {
+    expect(sessionTabName(sess({}), "abcdef12-0000", writes)).toBe("Parser rewrite");
+    expect(sessionTabName(undefined, "abcdef12-0000", writes)).toBe("abcdef12");
+  });
+
+  it("keeps a fixed name when the CLI would show a different title", () => {
+    const aiFirst = { writesTitle: true, fromRename: false };
+    expect(sessionTabName(sess({ nameSource: "custom-title" }), "abcdef12-0000", aiFirst)).toBe(
+      "Parser rewrite",
+    );
+    const silent = { writesTitle: false, fromRename: true };
+    expect(sessionTabName(sess({ nameSource: "ai-title" }), "abcdef12-0000", silent)).toBe(
+      "Parser rewrite",
+    );
+  });
+
+  it("leaves a new session unnamed unless the CLI writes no title", () => {
+    expect(newSessionTabName("Claude", writes)).toBeUndefined();
+    expect(newSessionTabName("Claude", { writesTitle: false, fromRename: true })).toBe("Claude");
   });
 });

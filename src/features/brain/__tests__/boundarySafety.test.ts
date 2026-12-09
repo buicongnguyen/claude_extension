@@ -17,7 +17,7 @@ vi.mock("fs", async () => {
 import { importBrain, previewConflicts } from "../importer";
 import { exportBrain } from "../exporter";
 import { writeZip, readZip } from "../zip";
-import { CONFIG_LOCK } from "../../account/claudeLocks";
+import { CONFIG_LOCK } from "../../../core/claudeLocks";
 
 const workspace = path.join(HOME, "workspace");
 const config = path.join(HOME, ".claude.json");
@@ -88,8 +88,13 @@ describe("Brain archive boundaries", () => {
   it.each(['{"oauthAccount":{"accountUuid":"fake"},', "[]", "null", ""])(
     "preserves invalid existing live config: %s", (raw) => {
       put(config, raw);
-      expect(() => previewConflicts(mcp, workspace, ["global"])).toThrow(/left untouched/);
-      expect(() => importBrain(mcp, workspace, ["global"])).toThrow(/left untouched/);
+      // The preview lists no replacements instead of throwing; the import
+      // skips the MCP merge with a warning and reports what did land.
+      expect(previewConflicts(mcp, workspace, ["global"]).mcpReplacements).toEqual([]);
+      const result = importBrain(mcp, workspace, ["global"]);
+      expect(result.skipped).toEqual(["global/mcpServers.json"]);
+      expect(result.mergedMcpServers).toEqual([]);
+      expect(result.warnings).toEqual([expect.stringMatching(/left untouched/)]);
       expect(fs.readFileSync(config, "utf8")).toBe(raw);
       expect(fs.existsSync(CONFIG_LOCK.dir)).toBe(false);
     },
@@ -103,8 +108,10 @@ describe("Brain archive boundaries", () => {
       if (args[0] === config) throw Object.assign(new Error("denied"), { code: "EACCES" });
       return Reflect.apply(read, fs, args);
     });
-    expect(() => importBrain(mcp, workspace, ["global"])).toThrow(/left untouched/);
+    const result = importBrain(mcp, workspace, ["global"]);
     blocked.mockRestore();
+    expect(result.skipped).toEqual(["global/mcpServers.json"]);
+    expect(result.warnings).toEqual([expect.stringMatching(/left untouched/)]);
     expect(fs.readFileSync(config, "utf8")).toBe(original);
   });
 

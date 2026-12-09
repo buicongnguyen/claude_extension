@@ -6,6 +6,7 @@
  */
 import { useRef } from "preact/hooks";
 import { useApi } from "../../../../../webview/shared/hooks";
+import { claudeCodeInstalled, marketplaceSkillsUrl } from "../../../../../webview/shared/model";
 import {
   Button,
   EmptyState,
@@ -18,10 +19,8 @@ import type { Skill } from "../../../types";
 import { getSkillDetail, getSkills, launchSkillInChat, openUrl } from "../../api";
 import { groupSkills } from "../../lib";
 import {
-  claudeCodeInstalled,
   countByScope,
   filteredSkills,
-  marketplaceSkillsUrl,
   type ScopeFilter,
   scopeFilter,
   searchQuery,
@@ -58,13 +57,15 @@ function buildRows(list: Skill[]): Row[] {
   return rows;
 }
 
-/** Build the scope-filter options, hiding the Plugin segment when empty. */
+/** Build the scope-filter options, hiding the claude.ai and Plugin segments when empty. */
 function scopeOptions(total: number): ScopeOption<ScopeFilter>[] {
   const opts: ScopeOption<ScopeFilter>[] = [
     { value: "all", label: "All", count: total },
     { value: "project", label: "Project", count: countByScope("project") },
     { value: "global", label: "Global", count: countByScope("global") },
   ];
+  const syncedCount = countByScope("claude.ai");
+  if (syncedCount > 0) opts.push({ value: "claude.ai", label: "claude.ai", count: syncedCount });
   const pluginCount = countByScope("plugin");
   if (pluginCount > 0) opts.push({ value: "plugin", label: "Plugin", count: pluginCount });
   return opts;

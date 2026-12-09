@@ -8,8 +8,8 @@
 import type { AccountData, UsageStats } from "../../types";
 import type {
   PromptCacheMissCause,
+  SpendUsd,
   StatuslinePullRequest,
-  StatuslineRepo,
 } from "../../statuslineCore";
 import { cutoffDaysForPeriod, type Period } from "./heatmap";
 
@@ -414,6 +414,31 @@ export function accountKey(data: AccountData): string {
   return `${slug}|${email}`;
 }
 
+/** How each gateway budget period reads after the amount. */
+const SPEND_PERIOD_PHRASES: Record<string, string> = {
+  daily: "today",
+  weekly: "this week",
+  monthly: "this month",
+};
+
+/**
+ * The gateway spend cap in words: "$12.40 of $50.00 this month". A zero
+ * limit means the gateway set no ceiling, so "of $0.00" would read as
+ * already over budget; it says "$12.40 spent" instead. A period this
+ * build has no phrase for still renders, in parentheses, rather than
+ * being dropped.
+ */
+export function formatSpend(usd: SpendUsd): string {
+  const used = formatMoney(Math.round(usd.usedUsd * 100), "USD");
+  const amount =
+    usd.limitUsd > 0
+      ? `${used} of ${formatMoney(Math.round(usd.limitUsd * 100), "USD")}`
+      : `${used} spent`;
+  if (!usd.period) return amount;
+  const phrase = SPEND_PERIOD_PHRASES[usd.period] ?? `(${usd.period})`;
+  return `${amount} ${phrase}`;
+}
+
 /**
  * Abbreviated currency for tight columns: $22.4K, $1.5M, $345.12.
  * Below $1,000 we keep two decimals so small spend reads exactly;
@@ -474,23 +499,6 @@ export function formatMissCause(cause: PromptCacheMissCause | null): string {
     return `${joined} (${parts.join(" / ")} tools)`;
   }
   return joined;
-}
-
-/**
- * The forge that needs no naming. Every other host is spelled out, so a
- * self-hosted GitLab or a Bitbucket remote is distinguishable at a
- * glance, while the overwhelmingly common case stays "owner/name".
- */
-const IMPLIED_REPO_HOST = "github.com";
-
-/**
- * Repository identity as one line: "owner/name", or "host/owner/name"
- * when the remote is not on github.com. "" when there is no repo.
- */
-export function formatRepo(repo: StatuslineRepo | null): string {
-  if (!repo) return "";
-  const path = `${repo.owner}/${repo.name}`;
-  return repo.host && repo.host !== IMPLIED_REPO_HOST ? `${repo.host}/${path}` : path;
 }
 
 /**

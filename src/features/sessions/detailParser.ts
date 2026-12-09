@@ -10,6 +10,7 @@
  */
 import { iterateJsonlFile, getSessionFile } from "./metaParser";
 import { parseSessions } from "./historyParser";
+import { injectedTurnKind } from "./turnOrigin";
 import type {
   Session,
   SessionDetail,
@@ -17,6 +18,7 @@ import type {
   Message,
   ToolUseBlock,
 } from "./types";
+import type { DetailMode } from "../../shared/protocol/messages";
 
 /** Maximum messages returned per detail view page (first/last). */
 const DETAIL_PAGE_SIZE = 50;
@@ -73,6 +75,7 @@ function summariseToolInput(name: string, input: unknown): string {
  * @param mode - "last" returns the most recent N messages (default, so
  *   continued sessions show the latest conversation). "first" returns the
  *   earliest N messages (the session's opening). N = DETAIL_PAGE_SIZE (50).
+ *   "all" returns the whole transcript, in order.
  *
  * The caller gets `totalMessages` to decide whether to show a toggle, and
  * `mode` echoed back so the webview knows which view is active.
@@ -82,7 +85,7 @@ function summariseToolInput(name: string, input: unknown): string {
 export function parseSessionDetail(
   sessionId: string,
   cachedSession?: Session,
-  mode: "first" | "last" = "last",
+  mode: DetailMode = "last",
   query?: string,
 ): SessionDetail | null {
   const session =
@@ -174,6 +177,13 @@ export function parseSessionDetail(
       content: content.slice(0, MAX_PREVIEW_CHARS),
       timestamp: entry.timestamp ?? "",
     };
+    // A task notification, peer message or meta record is filed under
+    // `role: "user"` but was never typed by the person; tag it so the view
+    // can label and collapse it instead of presenting it as "You".
+    if (role === "user") {
+      const injected = injectedTurnKind(entry);
+      if (injected) msg.injected = injected;
+    }
     if (toolUses.length > 0) msg.toolUses = toolUses.slice(0, 100);
     if (thinkingText) msg.thinking = thinkingText.slice(0, MAX_PREVIEW_CHARS);
     if (role === "assistant") {
@@ -214,6 +224,9 @@ export function parseSessionDetail(
       }
     } else if (mode === "first") {
       if (allMessages.length < DETAIL_PAGE_SIZE) allMessages.push(msg);
+    } else if (mode === "all") {
+      // Every message, each still trimmed to the bounded preview above.
+      allMessages.push(msg);
     } else {
       allMessages.push(msg);
       if (allMessages.length > DETAIL_PAGE_SIZE) allMessages.shift();
@@ -225,10 +238,14 @@ export function parseSessionDetail(
     previewLimited: previewLimited || totalMatches > MAX_MATCHES, totalToolUses, ...(hasUsage ? { totalUsage } : {}),
   };
 
-  // Default paged view (no query).
-  const page = mode === "first"
-    ? allMessages.slice(0, DETAIL_PAGE_SIZE)
-    : allMessages.slice(-DETAIL_PAGE_SIZE);
+  // Default paged view (no query). "all" is unbounded, like a search result:
+  // the webview windows what it renders, so the DOM stays bounded either way.
+  const page =
+    mode === "all"
+      ? allMessages
+      : mode === "first"
+        ? allMessages.slice(0, DETAIL_PAGE_SIZE)
+        : allMessages.slice(-DETAIL_PAGE_SIZE);
 
   return {
     ...session,

@@ -1,19 +1,27 @@
 // Modified for the personal fork, October 2026. See NOTICE.
 /**
- * MCP server parsing — reads MCP server configurations from project-level
- * .mcp.json and global ~/.claude/mcp.json files.
+ * MCP server parsing — reads MCP server configurations from the project's
+ * .mcp.json, ~/.claude.json (user servers at the top level, local servers and
+ * the `/mcp` toggles under the workspace's `projects` entry), the legacy
+ * ~/.claude/mcp.json, and installed plugins.
  * Pure Node.js file I/O, no VS Code dependency.
  */
 import * as fs from "fs";
 import * as path from "path";
-import * as os from "os";
-import { MCP_AUTH_CACHE_FILE, claudeSettingsPath } from "../../core/config";
-import { writeFileAtomic } from "../../core/atomicWrite";
-import { CONFIG_LOCK, withLocks, describeLockFailure, type LockFailure } from "../account/claudeLocks";
-import { isMcpCliName, MCP_NAME_ERROR } from "../../shared/mcpNames";
+import {
+  CLAUDE_DIR,
+  CLAUDE_JSON_FILE,
+  MCP_AUTH_CACHE_FILE,
+  canonicalPath,
+  claudeSettingsPath,
+} from "../../core/config";
+import { describeReadRefusal, readJsonObjectForWrite, writeFileAtomic } from "../../core/atomicWrite";
 import { createMtimeCache } from "../../core/mtimeCache";
+import { withLocks, CONFIG_LOCK, type LockFailure } from "../../core/claudeLocks";
 import { loadActivePlugins, findPluginMcpFile, type ActivePlugin } from "../../core/plugins";
 import type { McpServerInput } from "../../shared/protocol/messages";
+import { isMcpCliName, MCP_NAME_ERROR } from "../../shared/mcpNames";
+import { claudeCwd, claudeProjectKey } from "./projectKey";
 import type { McpServer, McpServerScope, McpServerType } from "./types";
 
 /** Servers parsed from every scope, plus any per-file parse failures. */
@@ -40,10 +48,47 @@ const mcpCache = createMtimeCache<FileParseResult>();
  * servers in ~/.claude.json under a top-level `mcpServers` key — this is where
  * real global servers actually live. (It does NOT use ~/.claude/mcp.json.)
  */
-const CLAUDE_JSON_FILE: string = path.join(os.homedir(), ".claude.json");
+
+/**
+ * The `.mcp.json` files Claude Code merges into project scope, farthest
+ * first: one in the session's cwd and in every ancestor of it, up to but not
+ * including the filesystem root — past the repo root and home alike. Merged
+ * in this order, the file nearest the workspace wins a name clash. (Checked
+ * against `claude mcp list` 2.1.287 run in a repo subfolder.)
+ */
+function projectMcpFiles(workspacePath: string): string[] {
+  const dirs: string[] = [];
+  for (let dir = claudeCwd(workspacePath); dir !== path.parse(dir).root; dir = path.dirname(dir)) {
+    dirs.push(dir);
+  }
+  return dirs.reverse().map((dir) => path.join(dir, ".mcp.json"));
+}
+
+/**
+ * The `.mcp.json` that holds the project server `name` Claude Code loads —
+ * the nearest file declaring it — so an edit or delete changes the entry
+ * that is actually in effect. A name no file declares resolves to the
+ * workspace's own `.mcp.json`, where new project servers go.
+ */
+export function projectMcpFileFor(name: string, workspacePath: string): string {
+  const holder = projectMcpFiles(workspacePath)
+    .reverse()
+    .find((file) => readMcpServersFromFile(file, { scope: "project" }).servers.some((s) => s.name === name));
+  return holder ?? path.join(workspacePath, ".mcp.json");
+}
+
+/**
+ * The ancestor `.mcp.json` the effective project server `name` is declared
+ * in, or null when it lives in (or would go to) the workspace's own file. An
+ * ancestor file is shared by every project beneath its folder.
+ */
+export function projectMcpAncestorFile(name: string, workspacePath: string): string | null {
+  const holder = projectMcpFileFor(name, workspacePath);
+  return canonicalPath(holder) === canonicalPath(path.join(workspacePath, ".mcp.json")) ? null : holder;
+}
 
 /** Legacy global MCP config (~/.claude/mcp.json) — read for older setups. */
-const GLOBAL_MCP_FILE: string = path.join(os.homedir(), ".claude", "mcp.json");
+const GLOBAL_MCP_FILE: string = path.join(CLAUDE_DIR, "mcp.json");
 
 /**
  * Write an MCP config back atomically (temp + rename) so a crash can't leave
@@ -83,6 +128,17 @@ export function globalMcpFileFor(name: string): string {
 }
 
 /**
+ * True when the global server `name` exists only in the legacy
+ * ~/.claude/mcp.json — a file Claude Code does not read.
+ */
+export function isLegacyGlobalMcpServer(name: string): boolean {
+  return (
+    globalMcpFileFor(name) === GLOBAL_MCP_FILE &&
+    readMcpServersFromFile(GLOBAL_MCP_FILE, { scope: "global" }).servers.some((s) => s.name === name)
+  );
+}
+
+/**
  * Resolve the global-scope config file to open when there is no
  * specific server name to look up (the config-level "Open Config"
  * action). Prefer the canonical ~/.claude.json when it exists; only
@@ -93,13 +149,26 @@ export function globalMcpConfigFile(): string {
 }
 
 /**
- * Read and parse MCP servers from a single JSON config file.
- * Returns an empty array if the file does not exist or cannot be parsed.
- *
- * @param filePath - Absolute path to the .mcp.json or mcp.json file
- * @param scope - Whether these are "global" or "project" servers
- * @returns Array of parsed McpServer objects
+ * Run a read-modify-write of `filePath`, holding Claude Code's config lock
+ * when the file is ~/.claude.json. That file also carries oauthAccount,
+ * per-project trust and MCP approvals, and Claude Code rewrites it whole
+ * under the same lock; without taking it, our write — based on a read that
+ * predates Claude Code's — would silently revert whatever it just saved.
+ * `work` must do its own read so the write builds on the freshest file.
  */
+function withConfigFileLock(filePath: string, work: () => McpWriteResult): McpWriteResult {
+  if (filePath !== CLAUDE_JSON_FILE) return work();
+  const result = withLocks([CONFIG_LOCK], work);
+  return result.ok ? result.value : { ok: false, error: describeConfigLockFailure(result.failure) };
+}
+
+function describeConfigLockFailure(failure: LockFailure): string {
+  return failure.reason === "busy"
+    ? `Claude Code is writing ${CLAUDE_JSON_FILE} right now. Try again in a moment.`
+    : `Could not coordinate with Claude Code to write ${CLAUDE_JSON_FILE} (${failure.detail}).`;
+}
+
+/** The scope (and, for plugin servers, the owning plugin) stamped on a parsed block. */
 interface McpReadOpts {
   scope: McpServerScope;
   pluginName?: string;
@@ -167,8 +236,9 @@ function buildServersFromBlock(
 
     // `disabled` is intentionally NOT read from this per-entry field —
     // Claude Code never honors it (see setProjectMcpServerDisabled);
-    // effective disabled state for project-scope servers is stamped
-    // afterwards from the `disabledMcpjsonServers` settings arrays.
+    // effective disabled state is stamped afterwards from the project
+    // entry's `disabledMcpServers` and, for project-scope servers, the
+    // `disabledMcpjsonServers` settings arrays.
     servers.push({
       name,
       type: resolveServerType(explicitType, command, url),
@@ -184,29 +254,98 @@ function buildServersFromBlock(
   return servers;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Read a config file for listing: its parsed object, `{}` when absent, or a
+ * user-readable failure naming the file.
+ */
+function readConfigForList(p: string): { config: Record<string, unknown>; error?: string } {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(p, "utf-8");
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { config: {} };
+    const message = (err as Error).message;
+    console.warn(`[claude-manager] Failed to read MCP config ${p}:`, message);
+    return { config: {}, error: `Failed to read ${p}: ${message}` };
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return { config: isRecord(parsed) ? parsed : {} };
+  } catch (err: unknown) {
+    const message = (err as Error).message;
+    console.warn(`[claude-manager] Failed to parse MCP config ${p}:`, message);
+    return { config: {}, error: `Failed to parse ${p}: ${message}` };
+  }
+}
+
 function readMcpServersFromFile(filePath: string, opts: McpReadOpts): FileParseResult {
   return mcpCache.get(filePath, (p) => {
-    let raw: string;
-    try {
-      raw = fs.readFileSync(p, "utf-8");
-    } catch (err: unknown) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return { servers: [] };
-      const message = (err as Error).message;
-      console.warn(`[claude-manager] Failed to read MCP config ${p}:`, message);
-      return { servers: [], error: `Failed to read ${p}: ${message}` };
-    }
-
-    let config: Record<string, unknown>;
-    try {
-      config = JSON.parse(raw) as Record<string, unknown>;
-    } catch (err: unknown) {
-      const message = (err as Error).message;
-      console.warn(`[claude-manager] Failed to parse MCP config ${p}:`, message);
-      return { servers: [], error: `Failed to parse ${p}: ${message}` };
-    }
-
-    return { servers: buildServersFromBlock(config.mcpServers, opts) };
+    const { config, error } = readConfigForList(p);
+    return { servers: buildServersFromBlock(config.mcpServers, opts), error };
   });
+}
+
+/**
+ * What the MCP tab needs from ~/.claude.json: the user-scope servers and the
+ * raw `projects` map, whose entry for the open workspace carries its local
+ * servers and `/mcp` toggles. Cached on the file's mtime — it is large, and
+ * every parse needs both halves.
+ */
+interface ClaudeJsonMcp {
+  user: McpServer[];
+  projects: Record<string, unknown>;
+  error?: string;
+}
+
+const claudeJsonCache = createMtimeCache<ClaudeJsonMcp>();
+
+function readClaudeJsonMcp(): ClaudeJsonMcp {
+  return claudeJsonCache.get(CLAUDE_JSON_FILE, (p) => {
+    const { config, error } = readConfigForList(p);
+    return {
+      user: buildServersFromBlock(config.mcpServers, { scope: "global" }),
+      projects: isRecord(config.projects) ? config.projects : {},
+      error,
+    };
+  });
+}
+
+function toStringSet(value: unknown): Set<string> {
+  return new Set(Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : []);
+}
+
+/** The workspace's `projects` entry in ~/.claude.json, as far as MCP goes. */
+interface ProjectEntryMcp {
+  /** `mcpServers` — what `claude mcp add` writes with its default `--scope local`. */
+  servers: McpServer[];
+  /** `disabledMcpServers` — the names `/mcp` turned off for this project. */
+  disabled: Set<string>;
+}
+
+function readProjectEntryMcp(workspacePath: string): ProjectEntryMcp {
+  const entry = readClaudeJsonMcp().projects[claudeProjectKey(workspacePath)];
+  if (!isRecord(entry)) return { servers: [], disabled: new Set() };
+  return {
+    servers: buildServersFromBlock(entry.mcpServers, { scope: "local" }),
+    disabled: toStringSet(entry.disabledMcpServers),
+  };
+}
+
+/**
+ * The name `disabledMcpServers` records a server under. Plugin servers are
+ * namespaced `plugin:<plugin>:<server>` with the plugin's bare name (no
+ * `@marketplace`) — the key the CLI loads them under; every other scope uses
+ * the plain server name, so one entry covers a name configured in several.
+ */
+export function cliServerKey(server: Pick<McpServer, "name" | "scope" | "pluginName">): string {
+  if (server.scope !== "plugin") return server.name;
+  const pluginName = server.pluginName ?? "";
+  const at = pluginName.indexOf("@");
+  return `plugin:${at === -1 ? pluginName : pluginName.slice(0, at)}:${server.name}`;
 }
 
 /**
@@ -235,13 +374,21 @@ function readPluginMcpServers(plugin: ActivePlugin): McpServer[] {
   return readMcpServersFromFile(file, opts).servers;
 }
 
-/** Server names Claude Code has enabled/disabled via a settings file's arrays. */
+/**
+ * One settings file's say on project `.mcp.json` servers: names it rejects,
+ * names it approves, and whether it approves every project server at once.
+ */
 interface McpToggleFileState {
   disabled: Set<string>;
   enabled: Set<string>;
+  enableAll: boolean;
 }
 
-const EMPTY_TOGGLE_STATE: McpToggleFileState = { disabled: new Set(), enabled: new Set() };
+const EMPTY_TOGGLE_STATE: McpToggleFileState = {
+  disabled: new Set(),
+  enabled: new Set(),
+  enableAll: false,
+};
 
 function readToggleArrays(filePath: string): McpToggleFileState {
   try {
@@ -249,10 +396,13 @@ function readToggleArrays(filePath: string): McpToggleFileState {
     const data = JSON.parse(raw) as {
       disabledMcpjsonServers?: unknown;
       enabledMcpjsonServers?: unknown;
+      enableAllProjectMcpServers?: unknown;
     };
-    const toSet = (value: unknown): Set<string> =>
-      new Set(Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : []);
-    return { disabled: toSet(data.disabledMcpjsonServers), enabled: toSet(data.enabledMcpjsonServers) };
+    return {
+      disabled: toStringSet(data.disabledMcpjsonServers),
+      enabled: toStringSet(data.enabledMcpjsonServers),
+      enableAll: data.enableAllProjectMcpServers === true,
+    };
   } catch {
     return EMPTY_TOGGLE_STATE;
   }
@@ -260,10 +410,9 @@ function readToggleArrays(filePath: string): McpToggleFileState {
 
 /**
  * Read the `disabledMcpjsonServers` / `enabledMcpjsonServers` arrays
- * Claude Code itself uses to toggle project `.mcp.json` servers,
- * across local → project → global settings files (in that precedence
- * order). This is the real mechanism — NOT any field on the server's
- * `.mcp.json` entry.
+ * Claude Code itself uses to approve or reject project `.mcp.json` servers,
+ * from the local, project and global settings files. This is the real
+ * mechanism — NOT any field on the server's `.mcp.json` entry.
  */
 function readMcpToggleStates(workspacePath: string): McpToggleFileState[] {
   return [
@@ -275,18 +424,26 @@ function readMcpToggleStates(workspacePath: string): McpToggleFileState[] {
     .map(readToggleArrays);
 }
 
-/** Effective disabled state for a project-scope server: first file that mentions it wins. */
-function isProjectServerDisabled(name: string, states: McpToggleFileState[]): boolean {
-  for (const state of states) {
-    if (state.disabled.has(name)) return true;
-    if (state.enabled.has(name)) return false;
-  }
-  return false;
+type ProjectServerApproval = "approved" | "disabled" | "pending";
+
+/**
+ * Effective approval of a project-scope server, as the CLI decides it. Claude
+ * Code merges these arrays across every settings file before looking, so a
+ * rejection in ANY file wins — a local `enabledMcpjsonServers` entry does not
+ * override a team `disabledMcpjsonServers` one. Failing a rejection, a name in
+ * any approval list or `enableAllProjectMcpServers` anywhere approves it. A
+ * server named nowhere is NOT enabled: Claude Code asks the user to approve it
+ * before starting it, so it reads as "pending" rather than silently running.
+ */
+function projectServerApproval(name: string, states: McpToggleFileState[]): ProjectServerApproval {
+  if (states.some((s) => s.disabled.has(name))) return "disabled";
+  return states.some((s) => s.enabled.has(name) || s.enableAll) ? "approved" : "pending";
 }
 
 /**
- * Parse all MCP servers from both project-level (.mcp.json in workspace root)
- * and global (~/.claude.json) configuration files.
+ * Parse all MCP servers: project (.mcp.json in the workspace root), local
+ * (the workspace's ~/.claude.json project entry), global (~/.claude.json
+ * top level, plus the legacy file) and plugins.
  *
  * A malformed config file contributes an error string (naming the
  * file) instead of aborting the whole parse — the other scopes still
@@ -299,25 +456,37 @@ export function parseMcpServers(workspacePath?: string): McpParseResult {
   const servers: McpServer[] = [];
   const errors: string[] = [];
 
-  // Project-level MCP servers (.mcp.json in project root)
+  // Project-level MCP servers: every .mcp.json from the filesystem root
+  // down to the workspace, the nearest declaration of a name winning.
   if (workspacePath) {
-    const projectMcpFile = path.join(workspacePath, ".mcp.json");
-    const result = readMcpServersFromFile(projectMcpFile, { scope: "project" });
-    servers.push(...result.servers);
-    if (result.error) errors.push(result.error);
+    const effective = new Map<string, McpServer>();
+    const files = projectMcpFiles(workspacePath);
+    files.forEach((file, i) => {
+      const result = readMcpServersFromFile(file, { scope: "project" });
+      if (result.error) errors.push(result.error);
+      // A fresh object: the cached ones must not carry this workspace's view.
+      const ancestorFile = i < files.length - 1 ? file : undefined;
+      for (const server of result.servers) effective.set(server.name, { ...server, ancestorFile });
+    });
+    servers.push(...effective.values());
   }
+
+  const claudeJson = readClaudeJsonMcp();
+  if (claudeJson.error) errors.push(claudeJson.error);
+  const projectEntry: ProjectEntryMcp = workspacePath
+    ? readProjectEntryMcp(workspacePath)
+    : { servers: [], disabled: new Set() };
+  servers.push(...projectEntry.servers);
 
   // Global / user MCP servers. Canonical location is ~/.claude.json's
   // top-level mcpServers (where `claude mcp add -s user` writes); merge the
   // legacy ~/.claude/mcp.json for older setups, deduping by name.
-  const globalResult = readMcpServersFromFile(CLAUDE_JSON_FILE, { scope: "global" });
-  if (globalResult.error) errors.push(globalResult.error);
-  const globalServers = globalResult.servers;
+  const globalServers = [...claudeJson.user];
   const seen = new Set(globalServers.map((s) => s.name));
   const legacyResult = readMcpServersFromFile(GLOBAL_MCP_FILE, { scope: "global" });
   if (legacyResult.error) errors.push(legacyResult.error);
   for (const s of legacyResult.servers) {
-    if (!seen.has(s.name)) globalServers.push(s);
+    if (!seen.has(s.name)) globalServers.push({ ...s, legacyFile: true });
   }
   servers.push(...globalServers);
 
@@ -326,28 +495,33 @@ export function parseMcpServers(workspacePath?: string): McpParseResult {
     servers.push(...readPluginMcpServers(plugin));
   }
 
-  // Stamp effective disabled state on project-scope servers. Applied
-  // post-cache (not baked into the .mcp.json-keyed cache above) since
-  // it depends on settings files, which have their own mtimes.
-  if (workspacePath) {
-    const states = readMcpToggleStates(workspacePath);
-    for (const server of servers) {
-      if (server.scope === "project" && isProjectServerDisabled(server.name, states)) {
-        server.disabled = true;
-      }
+  // Stamp per-parse state onto copies: the objects above are shared with
+  // the mtime cache, and mutating them would make a stamp outlive its
+  // cause — a server disabled once would stay disabled after re-enabling,
+  // because the toggle rewrites settings.local.json, not .mcp.json.
+  const toggleStates = workspacePath ? readMcpToggleStates(workspacePath) : [];
+  const stamped = servers.map((server) => {
+    const copy: McpServer = { ...server };
+    // `/mcp` turns a server off for this project by name, whatever its
+    // scope — the CLI filters every server through disabledMcpServers.
+    if (projectEntry.disabled.has(cliServerKey(server))) copy.disabled = true;
+    // Project servers are additionally gated by the settings files'
+    // approval arrays, which have their own mtimes.
+    if (server.scope === "project") {
+      const approval = projectServerApproval(server.name, toggleStates);
+      if (approval === "disabled") copy.disabled = true;
+      if (approval === "pending") copy.pendingApproval = true;
     }
-  }
-
-  // Stamp a local, offline health signal on stdio servers: does the
-  // launch command resolve on PATH? url-transport servers are left
-  // undefined — the extension never probes network reachability.
-  for (const server of servers) {
+    // Local, offline health signal: does the stdio launch command resolve
+    // on PATH? url-transport servers are left undefined — the extension
+    // never probes network reachability.
     if (server.type === "stdio" && server.command) {
-      server.commandAvailable = commandExistsOnPath(server.command);
+      copy.commandAvailable = commandExistsOnPath(server.command);
     }
-  }
+    return copy;
+  });
 
-  return { servers, errors };
+  return { servers: stamped, errors };
 }
 
 /**
@@ -417,33 +591,6 @@ interface McpToggleSettingsShape {
   [key: string]: unknown;
 }
 
-/**
- * Read a settings file for a read-modify-write pass.
- *
- * `{}` when absent or blank — safe to create. **null when it exists but
- * cannot be read as a JSON object**: the caller must not write, or
- * toggling one MCP server would replace the user's settings.json with
- * nothing but the toggle arrays.
- */
-function readToggleSettings(filePath: string): McpToggleSettingsShape | null {
-  let raw: string;
-  try {
-    raw = fs.readFileSync(filePath, "utf-8");
-  } catch {
-    return {};
-  }
-  if (raw.trim() === "") return {};
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as McpToggleSettingsShape;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
 function writeSettingsJson(filePath: string, data: unknown): boolean {
   try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -454,49 +601,147 @@ function writeSettingsJson(filePath: string, data: unknown): boolean {
   }
 }
 
-/** Strip the extension's old (non-standard, never-honored) per-entry `disabled` key. */
+/**
+ * Strip the extension's old (non-standard, never-honored) per-entry
+ * `disabled` key. Only the workspace's own `.mcp.json` — an ancestor file is
+ * shared with other projects, and a toggle must not rewrite it.
+ */
 function stripLegacyDisabledKey(name: string, workspacePath: string): void {
   const mcpFile = path.join(workspacePath, ".mcp.json");
-  let raw: string;
-  try {
-    raw = fs.readFileSync(mcpFile, "utf-8");
-  } catch {
-    return;
-  }
-  let config: Record<string, unknown>;
-  try {
-    config = JSON.parse(raw) as Record<string, unknown>;
-  } catch {
-    return;
-  }
+  const read = readJsonObjectForWrite(mcpFile);
+  if (!read.ok || read.raw === null) return;
+  const config = read.data;
   const servers = config.mcpServers as Record<string, Record<string, unknown>> | undefined;
   const entry = servers?.[name];
   if (!entry || !("disabled" in entry)) return;
   delete entry.disabled;
-  writeMcpConfig(mcpFile, config, raw);
+  writeMcpConfig(mcpFile, config, read.raw);
+}
+
+/**
+ * The shape Claude Code gives a project entry it has never written: it
+ * applies its change to `projects[key] ?? <this>` and stores the result. A
+ * first local server or toggle seeds the same object, so the entry reads
+ * exactly as if the CLI had created it. A fresh copy per call — callers
+ * mutate it.
+ */
+function newProjectEntry(): Record<string, unknown> {
+  return {
+    allowedTools: [],
+    mcpContextUris: [],
+    mcpServers: {},
+    enabledMcpjsonServers: [],
+    disabledMcpjsonServers: [],
+    hasTrustDialogAccepted: false,
+    hasClaudeMdExternalIncludesApproved: false,
+    hasClaudeMdExternalIncludesWarningShown: false,
+  };
+}
+
+/**
+ * `parent[key]` as an object, seeding it with `seed()` when absent and
+ * `create` is set. A present value of the wrong type is never replaced —
+ * that would discard whatever the user or the CLI put there.
+ */
+function childRecord(
+  parent: Record<string, unknown>,
+  key: string,
+  create: boolean,
+  seed: () => Record<string, unknown> = () => ({}),
+): Record<string, unknown> | undefined {
+  const value = parent[key];
+  if (isRecord(value)) return value;
+  if (value !== undefined || !create) return undefined;
+  const fresh = seed();
+  parent[key] = fresh;
+  return fresh;
+}
+
+/** The workspace's entry in a parsed ~/.claude.json, under the CLI's own key. */
+function projectEntryIn(
+  config: Record<string, unknown>,
+  workspacePath: string,
+  create: boolean,
+): Record<string, unknown> | undefined {
+  const projects = childRecord(config, "projects", create);
+  return projects && childRecord(projects, claudeProjectKey(workspacePath), create, newProjectEntry);
+}
+
+/**
+ * Turn a server off (or back on) for this project the way `/mcp` does: by
+ * name in the project entry's `disabledMcpServers` in ~/.claude.json. The CLI
+ * honors that list for every scope — local, user, plugin and `.mcp.json` —
+ * and applies it to this project only, even for a user-scope server.
+ *
+ * Mirrors the CLI's write: an emptied list stays as `[]`, and nothing is
+ * written when the name is already where it should be.
+ */
+export function setMcpServerDisabled(
+  serverKey: string,
+  disabled: boolean,
+  workspacePath: string,
+): McpWriteResult {
+  return withConfigFileLock(CLAUDE_JSON_FILE, () => {
+    const read = readConfig(CLAUDE_JSON_FILE);
+    if (!read.ok) return { ok: false, error: read.error };
+    const current = projectEntryIn(read.config, workspacePath, false)?.disabledMcpServers;
+    const list = Array.isArray(current) ? current : [];
+    if (list.includes(serverKey) === disabled && (current === undefined || Array.isArray(current))) {
+      return { ok: true, changed: false };
+    }
+    const entry = projectEntryIn(read.config, workspacePath, true);
+    if (!entry) return { ok: false, error: `${CLAUDE_JSON_FILE} has a malformed "projects" entry.` };
+    entry.disabledMcpServers = disabled
+      ? [...list, serverKey]
+      : list.filter((name) => name !== serverKey);
+    return writeMcpConfig(CLAUDE_JSON_FILE, read.config, read.raw)
+      ? { ok: true, changed: true }
+      : { ok: false, error: `Failed to write ${CLAUDE_JSON_FILE}.` };
+  });
 }
 
 /**
  * Enable/disable a **project-scope** MCP server the way Claude Code
- * actually does: by adding/removing its name in the
- * `disabledMcpjsonServers` / `enabledMcpjsonServers` arrays of
- * `<workspace>/.claude/settings.local.json` (a personal, gitignored
- * file — this is a per-developer preference, not a team-wide config
- * change). There is no equivalent mechanism for global-scope servers,
- * so this function only handles `project`; callers must reject other
- * scopes before calling.
+ * actually does: through the `disabledMcpjsonServers` /
+ * `enabledMcpjsonServers` arrays of `<workspace>/.claude/settings.local.json`
+ * (a personal, gitignored file — this is a per-developer preference, not a
+ * team-wide config change). Other scopes go through setMcpServerDisabled.
  *
- * @returns true if the write succeeded
+ * settings.local.json is read through the shared refusal rule
+ * (readJsonObjectForWrite): writing into a file we could not read would
+ * replace it with nothing but these two keys.
+ *
+ * `enabledMcpjsonServers` is Claude Code's APPROVAL list — the CLI writes it
+ * when the user accepts its "New MCP servers found in .mcp.json" prompt — so
+ * enabling always records the name there. Dropping it instead would leave
+ * the server in neither list, and the CLI would ask for approval again.
+ *
+ * Enabling also clears the name from `disabledMcpServers`: `/mcp` records a
+ * project server's switch there too, and the CLI honors either list.
  */
 export function setProjectMcpServerDisabled(
   name: string,
   disabled: boolean,
   workspacePath: string,
-): boolean {
+): McpWriteResult {
   const filePath = claudeSettingsPath("local", workspacePath);
-  if (!filePath) return false;
-  const data = readToggleSettings(filePath);
-  if (data === null) return false;
+  if (!filePath) return { ok: false, error: "Open a folder to toggle its MCP servers." };
+  if (!disabled) {
+    // The CLI unions the rejection lists of every settings file, so a local
+    // approval cannot outvote a shared one; say where the rejection lives.
+    const rejecting = [claudeSettingsPath("project", workspacePath), claudeSettingsPath("global")]
+      .filter((p): p is string => p !== null)
+      .find((p) => readToggleArrays(p).disabled.has(name));
+    if (rejecting) {
+      return {
+        ok: false,
+        error: `${rejecting} lists "${name}" in disabledMcpjsonServers, which Claude Code honors over any local approval. Remove it there.`,
+      };
+    }
+  }
+  const read = readJsonObjectForWrite(filePath);
+  if (!read.ok) return { ok: false, error: `${describeReadRefusal(filePath, read)}.` };
+  const data = read.data as McpToggleSettingsShape;
 
   const removeFromArray = (key: "disabledMcpjsonServers" | "enabledMcpjsonServers"): void => {
     const arr = data[key];
@@ -520,25 +765,94 @@ export function setProjectMcpServerDisabled(
     removeFromArray("enabledMcpjsonServers");
   } else {
     removeFromArray("disabledMcpjsonServers");
-    // Only record an explicit "enabled" override locally when a
-    // broader-scope file still disables this name — otherwise there's
-    // nothing to override and the local file stays clean.
-    const stillDisabledElsewhere = [
-      claudeSettingsPath("project", workspacePath),
-      claudeSettingsPath("global", workspacePath),
-    ]
-      .filter((p): p is string => p !== null)
-      .map(readToggleArrays)
-      .some((s) => s.disabled.has(name));
-    if (stillDisabledElsewhere) addToArray("enabledMcpjsonServers");
-    else removeFromArray("enabledMcpjsonServers");
+    addToArray("enabledMcpjsonServers");
+  }
+
+  // Enabling touches two files. The ~/.claude.json half goes first, under
+  // Claude Code's lock: it is the one that can be refused (lock busy, file
+  // mid-write), and refusing it before settings.local.json changes leaves
+  // nothing half-done. Should the settings write then fail, the /mcp switch
+  // is put back, so the server reads exactly as it did before.
+  let clearedSwitch = false;
+  if (!disabled) {
+    const cleared = setMcpServerDisabled(name, false, workspacePath);
+    if (!cleared.ok) return cleared;
+    clearedSwitch = cleared.changed === true;
+  }
+
+  if (!writeSettingsJson(filePath, data)) {
+    const failed = `Failed to write ${filePath}.`;
+    if (!clearedSwitch) return { ok: false, error: failed };
+    const restored = setMcpServerDisabled(name, true, workspacePath);
+    return {
+      ok: false,
+      error: restored.ok
+        ? failed
+        : `${failed} Its /mcp switch in ${CLAUDE_JSON_FILE} was already cleared and could not be restored (${restored.error}).`,
+    };
   }
 
   // Best-effort cleanup of a stale key a previous version may have
   // written; failure here doesn't affect the toggle's own success.
   stripLegacyDisabledKey(name, workspacePath);
+  return { ok: true };
+}
 
-  return writeSettingsJson(filePath, data);
+/**
+ * Where an editable scope keeps its servers: the file, and the `mcpServers`
+ * map inside its parsed config (`create` builds the path to it when absent).
+ */
+interface McpServersTarget {
+  file: string;
+  servers(config: Record<string, unknown>, create: boolean): Record<string, unknown> | undefined;
+}
+
+function topLevelServers(file: string): McpServersTarget {
+  return { file, servers: (config, create) => childRecord(config, "mcpServers", create) };
+}
+
+/**
+ * Local scope: `projects[<CLI key>].mcpServers` in ~/.claude.json, the entry
+ * `claude mcp add` writes by default. Keyed exactly as the CLI keys it, so a
+ * subfolder or worktree of a repo lands on the repo's existing entry instead
+ * of a second one the CLI would never read.
+ */
+function localServers(workspacePath: string): McpServersTarget {
+  return {
+    file: CLAUDE_JSON_FILE,
+    servers: (config, create) => {
+      const entry = projectEntryIn(config, workspacePath, create);
+      return entry && childRecord(entry, "mcpServers", create);
+    },
+  };
+}
+
+/**
+ * Resolve the write target for an editable-scope server.
+ *
+ * A new global server always goes to ~/.claude.json — the only global file
+ * Claude Code reads (`claude mcp add -s user` writes there too). Resolving
+ * it by name, as edits do, sent every new server to the legacy
+ * ~/.claude/mcp.json, where Claude Code never sees it. An existing server
+ * keeps targeting whichever file holds it.
+ */
+function serverTarget(
+  scope: string,
+  name: string,
+  purpose: "add" | "edit",
+  workspacePath?: string,
+): McpServersTarget | null {
+  if (scope === "global") {
+    return topLevelServers(purpose === "add" ? CLAUDE_JSON_FILE : globalMcpFileFor(name));
+  }
+  if (!workspacePath) return null;
+  if (scope === "project") {
+    return topLevelServers(
+      purpose === "add" ? path.join(workspacePath, ".mcp.json") : projectMcpFileFor(name, workspacePath),
+    );
+  }
+  if (scope === "local") return localServers(workspacePath);
+  return null;
 }
 
 /**
@@ -546,29 +860,40 @@ export function setProjectMcpServerDisabled(
  *
  * @param name - The server name (key in mcpServers)
  * @param scope - Which config file to modify
- * @param workspacePath - Workspace path (needed for project scope)
- * @returns true if the write succeeded
+ * @param workspacePath - Workspace path (needed for project and local scope)
  */
-function deleteMcpServerUnlocked(
+export function deleteMcpServer(
   name: string,
   scope: McpServerScope,
   workspacePath?: string,
-): boolean {
-  if (scope === "plugin") return false;
-  if (scope === "project" && !workspacePath) return false;
-  const filePath = scope === "project" && workspacePath
-    ? path.join(workspacePath, ".mcp.json")
-    : globalMcpFileFor(name);
+): McpWriteResult {
+  if (scope === "plugin") {
+    return { ok: false, error: `"${name}" is provided by a plugin — manage it via /plugin.` };
+  }
+  const target = serverTarget(scope, name, "edit", workspacePath);
+  if (!target) return { ok: false, error: `Cannot write to ${scope} scope without a workspace.` };
 
-  const { raw, config, malformed } = readConfig(filePath);
-  if (malformed) return false;
+  return withConfigFileLock(target.file, () => {
+    const read = readConfig(target.file);
+    if (!read.ok) return { ok: false, error: read.error };
+    const servers = target.servers(read.config, false);
+    if (!servers || !Object.hasOwn(servers, name)) {
+      return { ok: false, error: `Server "${name}" was not found — it may have been edited on disk.` };
+    }
+    delete servers[name];
+    return writeMcpConfig(target.file, read.config, read.raw)
+      ? { ok: true }
+      : { ok: false, error: "Failed to write MCP config." };
+  });
+}
 
-  const servers = config.mcpServers as Record<string, unknown> | undefined;
-  if (!servers || !Object.hasOwn(servers, name)) return false;
-
-  delete servers[name];
-
-  return writeMcpConfig(filePath, config, raw);
+/**
+ * Fork: store `value` as an own, enumerable key. A valid CLI name such as
+ * `__proto__` assigned with `obj[name] = value` would set the prototype
+ * instead and vanish from the written JSON.
+ */
+function setOwn(obj: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
 }
 
 /** Build the raw `.mcp.json` entry object for a server from form input. */
@@ -587,85 +912,79 @@ function buildServerEntry(input: McpServerInput): Record<string, unknown> {
   return entry;
 }
 
-/** Resolve the write target file for an editable-scope server. */
-function serverConfigFile(scope: string, name: string, workspacePath?: string): string | null {
-  if (scope === "project") {
-    return workspacePath ? path.join(workspacePath, ".mcp.json") : null;
-  }
-  if (scope === "global") return globalMcpFileFor(name);
-  return null;
-}
-
 /**
- * Read a config file's raw text + parsed object.
+ * Read a config file's raw text + parsed object, or the reason it must not
+ * be rewritten — the shared rule in readJsonObjectForWrite.
  *
- * `malformed` is the part callers must honour. The old contract said
- * "callers treat empty config as can't write", but an empty config is
- * also what a brand-new file looks like — so addMcpServer could not tell
- * the two apart and happily wrote `{ mcpServers: { new } }` over a
- * .mcp.json (or ~/.claude.json) it had failed to parse, discarding every
- * other server in it. An explicit flag cannot be misread that way.
+ * Answering a refused file (unparseable, unreadable, or emptied by a
+ * Claude Code rewrite in progress) with an empty config is
+ * indistinguishable from a brand-new file, so addMcpServer would write
+ * `{ mcpServers: { new } }` over it, discarding every other server (and,
+ * for ~/.claude.json, the account and per-project state stored beside
+ * them). An absent file has no raw text; "" keeps writeMcpConfig's
+ * formatting probe working.
  */
-function readConfig(filePath: string): {
-  raw: string;
-  config: Record<string, unknown>;
-  malformed: boolean;
-} {
-  let raw = "";
-  try {
-    raw = fs.readFileSync(filePath, "utf-8");
-  } catch (err) {
-    return { raw: "", config: {}, malformed: (err as NodeJS.ErrnoException).code !== "ENOENT" };
-  }
-  if (raw.trim() === "") return { raw, config: {}, malformed: filePath === CLAUDE_JSON_FILE };
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const record = parsed as Record<string, unknown>;
-      if (record.mcpServers !== undefined && (!record.mcpServers || typeof record.mcpServers !== "object" || Array.isArray(record.mcpServers))) {
-        return { raw, config: {}, malformed: true };
-      }
-      return { raw, config: record, malformed: false };
-    }
-  } catch {
-    return { raw, config: {}, malformed: true };
-  }
-  return { raw, config: {}, malformed: true };
-}
-
-/** Shared refusal message for a config file we cannot safely rewrite. */
-function malformedConfigError(filePath: string): string {
-  return `${filePath} isn't valid JSON, so it was left untouched. Fix or remove it, then try again.`;
+function readConfig(
+  filePath: string,
+): { ok: true; raw: string; config: Record<string, unknown> } | { ok: false; error: string } {
+  const read = readJsonObjectForWrite(filePath);
+  if (!read.ok) return { ok: false, error: `${describeReadRefusal(filePath, read)}.` };
+  return { ok: true, raw: read.raw ?? "", config: read.data };
 }
 
 export interface McpWriteResult {
   ok: boolean;
   error?: string;
+  /** A successful write the user should know the consequence of. */
+  notice?: string;
+  /** setMcpServerDisabled only: whether the file was actually rewritten. */
+  changed?: boolean;
 }
 
 /**
  * Add a new MCP server to the target scope's config file (creating the
- * file if needed). Rejects a duplicate name in that file.
+ * file if needed). Rejects a duplicate name in that scope.
  */
-function addMcpServerUnlocked(input: McpServerInput, workspacePath?: string): McpWriteResult {
+export function addMcpServer(input: McpServerInput, workspacePath?: string): McpWriteResult {
+  // Fork: only names the CLI accepts as a plain shell word, so login/logout
+  // commands built from them never need quoting.
   if (!isMcpCliName(input.name)) return { ok: false, error: MCP_NAME_ERROR };
-  const filePath = input.scope === "global" ? CLAUDE_JSON_FILE : serverConfigFile(input.scope, input.name, workspacePath);
-  if (!filePath) {
+  const target = serverTarget(input.scope, input.name, "add", workspacePath);
+  if (!target) {
     return { ok: false, error: `Cannot write to ${input.scope} scope without a workspace.` };
   }
-  const { raw, config, malformed } = readConfig(filePath);
-  if (malformed) return { ok: false, error: malformedConfigError(filePath) };
-  const servers = (config.mcpServers as Record<string, unknown>) ?? {};
-  if (Object.hasOwn(servers, input.name)) {
-    return { ok: false, error: `An MCP server named "${input.name}" already exists in ${input.scope} scope.` };
+  const duplicate = `An MCP server named "${input.name}" already exists in ${input.scope} scope.`;
+  // A legacy-file server of the same name would be shadowed by the new one
+  // (the parse prefers ~/.claude.json), so it counts as a duplicate.
+  if (
+    input.scope === "global" &&
+    readMcpServersFromFile(GLOBAL_MCP_FILE, { scope: "global" }).servers.some((s) => s.name === input.name)
+  ) {
+    return { ok: false, error: duplicate };
   }
-  config.mcpServers = { ...servers, [input.name]: buildServerEntry(input) };
-  // A brand-new file (no prior newline-indented content) should still be
-  // pretty-printed; seed the indent hint so writeMcpConfig formats it.
-  const indentHint = raw || '{\n  "mcpServers": {}\n}';
-  return writeMcpConfig(filePath, config, indentHint)
-    ? { ok: true }
-    : { ok: false, error: "Failed to write MCP config." };
+  // A project server an ancestor .mcp.json already declares is a legitimate
+  // override — the nearest file wins — but the user should hear that the
+  // shared definition no longer applies here.
+  const overridden =
+    input.scope === "project" && workspacePath ? projectMcpAncestorFile(input.name, workspacePath) : null;
+  const notice = overridden
+    ? `"${input.name}" in this workspace's .mcp.json now overrides the one declared in ${overridden}.`
+    : undefined;
+  return withConfigFileLock(target.file, () => {
+    const read = readConfig(target.file);
+    if (!read.ok) return { ok: false, error: read.error };
+    const { raw, config } = read;
+    const servers = target.servers(config, true);
+    if (!servers) return { ok: false, error: `${target.file} has a malformed "mcpServers" entry.` };
+    if (Object.hasOwn(servers, input.name)) return { ok: false, error: duplicate };
+    setOwn(servers, input.name, buildServerEntry(input));
+    // A brand-new file (no prior newline-indented content) should still be
+    // pretty-printed; seed the indent hint so writeMcpConfig formats it.
+    const indentHint = raw || '{\n  "mcpServers": {}\n}';
+    return writeMcpConfig(target.file, config, indentHint)
+      ? { ok: true, notice }
+      : { ok: false, error: "Failed to write MCP config." };
+  });
 }
 
 /**
@@ -673,52 +992,31 @@ function addMcpServerUnlocked(input: McpServerInput, workspacePath?: string): Mc
  * old key, writes the new). Identified by `originalName` within the
  * server's scope.
  */
-function updateMcpServerUnlocked(
+export function updateMcpServer(
   originalName: string,
   input: McpServerInput,
   workspacePath?: string,
 ): McpWriteResult {
   if (!isMcpCliName(input.name)) return { ok: false, error: MCP_NAME_ERROR };
-  const filePath = serverConfigFile(input.scope, originalName, workspacePath);
-  if (!filePath) {
+  const target = serverTarget(input.scope, originalName, "edit", workspacePath);
+  if (!target) {
     return { ok: false, error: `Cannot write to ${input.scope} scope without a workspace.` };
   }
-  const { raw, config, malformed } = readConfig(filePath);
-  if (malformed) return { ok: false, error: malformedConfigError(filePath) };
-  const servers = config.mcpServers as Record<string, unknown> | undefined;
-  if (!servers || !Object.hasOwn(servers, originalName)) {
-    return { ok: false, error: `Server "${originalName}" was not found — it may have been edited on disk.` };
-  }
-  if (input.name !== originalName && Object.hasOwn(servers, input.name)) {
-    return { ok: false, error: `An MCP server named "${input.name}" already exists.` };
-  }
-  const renamed = { ...servers };
-  delete renamed[originalName];
-  config.mcpServers = { ...renamed, [input.name]: buildServerEntry(input) };
-  return writeMcpConfig(filePath, config, raw)
-    ? { ok: true }
-    : { ok: false, error: "Failed to write MCP config." };
-}
-
-/** Lock before target resolution and reading: account switches and CLI writes share this config. */
-function withGlobalConfigLock<T>(scope: string, work: () => T, refused: (failure: LockFailure) => T): T {
-  if (scope !== "global") return work();
-  const result = withLocks([CONFIG_LOCK], work);
-  return result.ok ? result.value : refused(result.failure);
-}
-
-export function deleteMcpServer(name: string, scope: McpServerScope, workspacePath?: string): boolean {
-  return withGlobalConfigLock(scope, () => deleteMcpServerUnlocked(name, scope, workspacePath), () => false);
-}
-
-export function addMcpServer(input: McpServerInput, workspacePath?: string): McpWriteResult {
-  if (!isMcpCliName(input.name)) return { ok: false, error: MCP_NAME_ERROR };
-  return withGlobalConfigLock(input.scope, () => addMcpServerUnlocked(input, workspacePath),
-    (failure) => ({ ok: false, error: describeLockFailure(failure) }));
-}
-
-export function updateMcpServer(originalName: string, input: McpServerInput, workspacePath?: string): McpWriteResult {
-  if (!isMcpCliName(input.name)) return { ok: false, error: MCP_NAME_ERROR };
-  return withGlobalConfigLock(input.scope, () => updateMcpServerUnlocked(originalName, input, workspacePath),
-    (failure) => ({ ok: false, error: describeLockFailure(failure) }));
+  return withConfigFileLock(target.file, () => {
+    const read = readConfig(target.file);
+    if (!read.ok) return { ok: false, error: read.error };
+    const { raw, config } = read;
+    const servers = target.servers(config, false);
+    if (!servers || !Object.hasOwn(servers, originalName)) {
+      return { ok: false, error: `Server "${originalName}" was not found — it may have been edited on disk.` };
+    }
+    if (input.name !== originalName && Object.hasOwn(servers, input.name)) {
+      return { ok: false, error: `An MCP server named "${input.name}" already exists.` };
+    }
+    delete servers[originalName];
+    setOwn(servers, input.name, buildServerEntry(input));
+    return writeMcpConfig(target.file, config, raw)
+      ? { ok: true }
+      : { ok: false, error: "Failed to write MCP config." };
+  });
 }

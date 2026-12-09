@@ -1,11 +1,12 @@
 export type SettingsScope = "global" | "project" | "local";
 export type PermissionList = "allow" | "deny";
-export type DetailMode = "first" | "last";
+/** Which slice of a transcript to load: a page from either end, or all of it. */
+export type DetailMode = "first" | "last" | "all";
 
 /** Payload for creating/editing an MCP server from the webview form. */
 export interface McpServerInput {
   name: string;
-  /** "global" | "project" — the two writable scopes. */
+  /** "project" | "local" | "global" — the writable scopes. */
   scope: string;
   /** "stdio" | "http" | "sse" | "ws" */
   transport: string;
@@ -51,6 +52,7 @@ export type Message =
   | { type: "getSessionDetail"; sessionId: string; mode?: DetailMode; query?: string }
   | { type: "pinSession"; sessionId: string }
   | { type: "unpinSession"; sessionId: string }
+  | { type: "openSessionPanel"; sessionId: string }
   | { type: "getPromptHistory" }
   | { type: "copyPrompt"; text: string }
   | { type: "openPromptSession"; sessionId: string }
@@ -64,6 +66,8 @@ export type Message =
       enabled: boolean;
       scope: "global" | "project" | "local" | "managed";
     }
+  /** Install scopes are `claude plugin install --scope`'s own names. */
+  | { type: "installPlugin"; id: string; scope: "user" | "project" | "local" }
   | { type: "getMemories" }
   | { type: "openMemory"; project: string; fileName: string }
   | { type: "revealMemory"; project: string; fileName: string }
@@ -71,6 +75,12 @@ export type Message =
   | { type: "archiveSession"; sessionId: string }
   | { type: "unarchiveSession"; sessionId: string }
   | { type: "archiveSessions"; sessionIds: string[] }
+  | { type: "moveToFolder"; sessionIds: string[] }
+  | { type: "fileSessions"; sessionIds: string[]; folder: string }
+  | { type: "createFolder"; sessionIds?: string[] }
+  | { type: "openExplorer" }
+  | { type: "renameFolder"; folder: string }
+  | { type: "removeFolder"; folder: string }
   | { type: "confirmDelete"; sessionId: string; callback?: string }
   | { type: "renameSession"; sessionId: string }
   | { type: "forkSession"; sessionId: string }
@@ -182,6 +192,8 @@ export type Message =
   | { type: "restoreSettingsSnapshot"; scope: SettingsScope; snapshotId: string }
   | { type: "deleteSettingsSnapshot"; scope: SettingsScope; snapshotId: string }
   | { type: "ping"; id: number }
+  /** Open the welcome tour — the Show Welcome Tour command, relayed. */
+  | { type: "showIntro" }
   | { type: "workspacePath"; data: string }
   | { type: "workspaceBranch"; data: string }
   | { type: "settings"; [extra: string]: unknown }
@@ -189,9 +201,10 @@ export type Message =
   | {
       type: "userState";
       pinned?: string[];
-      deleted?: string[];
       renames?: Record<string, string>;
       archived?: string[];
+      folders?: Record<string, string>;
+      folderNames?: string[];
     }
   | { type: "navigateList" }
   | { type: "skills"; data: unknown }
@@ -201,8 +214,6 @@ export type Message =
   | { type: "searchIndexReady" }
   | { type: "error"; message: string }
   | { type: "ack" }
-  | { type: "reloadComplete" }
-  | { type: "projects"; data: string[] }
   | { type: "accountData"; data: unknown }
   | { type: "commands"; data: unknown }
   // `errors` carries user-readable parse failures (malformed config files)
@@ -213,7 +224,9 @@ export type Message =
   | { type: "promptHistory"; data: unknown }
   | { type: "memoryStore"; data: unknown }
   | { type: "pluginsData"; data: unknown }
-  | { type: "agents"; data: unknown; errors?: string[] }
+  // `noProjectScope`: why the workspace has no project agents dir (no folder
+  // open, or it is the home folder); absent when project scope is available.
+  | { type: "agents"; data: unknown; errors?: string[]; noProjectScope?: string }
   | { type: "quotaData"; result: unknown }
   | { type: "terminalSessions"; ids: string[] }
   | { type: "tempSessions"; ids: string[] }
@@ -247,35 +260,14 @@ export type Message =
   // === END CHECKPOINTS MESSAGES ===
   // === SESSIONS MESSAGES ===
   // Inbound (webview → host) session messages handled in
-  // features/sessions/messageHandlers.ts. `search`/`filter` ask the host to
-  // re-group the session list server-side; the webview currently filters
-  // client-side instead, so these are a retained host capability rather than
-  // an actively-sent message (kept so the host stays able to serve them).
-  | { type: "search"; query: string }
-  | { type: "filter"; project?: string; branch?: string; dateRange?: [number, number] }
-  | { type: "deleteSession"; sessionId: string }
+  // features/sessions/messageHandlers.ts.
   | { type: "copyMarkdown"; sessionId: string }
   | { type: "openFile"; path: string }
   /**
    * Recreate a Claude-created worktree removed from disk, then resume the
    * session inside it. The host runs `git worktree add` behind a confirm modal.
    */
-  | { type: "createWorktree"; sessionId: string }
-  /**
-   * Host → webview incremental session-list update. Carries only changed
-   * rows so a file-watcher tick does not re-post the entire tree. The
-   * webview applies it via signal mutation (`applyDelta`). Sessions are
-   * passed through as `unknown[]` to keep the shared protocol free of the
-   * feature-local `Session` type; the feature narrows on receipt.
-   *
-   * Receive side only today: the webview handles this, but the host still
-   * re-posts the full `sessions` list on each watcher tick, so nothing emits
-   * a delta yet. Kept wired so an incremental emitter can drop in later.
-   */
-  | {
-      type: "sessions.delta";
-      payload: { added?: unknown[]; updated?: unknown[]; removed?: string[] };
-    };
+  | { type: "createWorktree"; sessionId: string };
 // === END SESSIONS MESSAGES ===
 
 type WebviewMessageType =
@@ -292,6 +284,7 @@ type WebviewMessageType =
   | "getSessionDetail"
   | "pinSession"
   | "unpinSession"
+  | "openSessionPanel"
   | "getPromptHistory"
   | "copyPrompt"
   | "openPromptSession"
@@ -300,6 +293,7 @@ type WebviewMessageType =
   | "openPluginSettings"
   | "copyPluginId"
   | "setPluginEnabled"
+  | "installPlugin"
   | "getMemories"
   | "openMemory"
   | "revealMemory"
@@ -307,6 +301,12 @@ type WebviewMessageType =
   | "archiveSession"
   | "unarchiveSession"
   | "archiveSessions"
+  | "moveToFolder"
+  | "fileSessions"
+  | "createFolder"
+  | "openExplorer"
+  | "renameFolder"
+  | "removeFolder"
   | "confirmDelete"
   | "renameSession"
   | "forkSession"
@@ -386,9 +386,6 @@ type WebviewMessageType =
   | "diffCheckpoint"
   | "restoreCheckpoint"
   // === SESSIONS MESSAGES ===
-  | "search"
-  | "filter"
-  | "deleteSession"
   | "copyMarkdown"
   | "openFile"
   | "createWorktree"
@@ -412,15 +409,12 @@ export const HOST_MESSAGE_TYPES: readonly HostMessage["type"][] = [
   "searchIndexReady",
   "error",
   "ack",
-  "reloadComplete",
-  "projects",
   "accountData",
   "commands",
   "hooks",
   "mcpServers",
   "agents",
   "quotaData",
-  "sessions.delta",
   "terminalSessions",
   "tempSessions",
   "worktrees",

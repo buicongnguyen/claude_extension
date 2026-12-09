@@ -25,6 +25,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { QUOTA_HISTORY_FILE } from "../../core/config";
 import { writeFileAtomic } from "../../core/atomicWrite";
+import { credentialsChangedAt, readCredentials } from "./credentials";
 import { readLiveAccountUuid } from "./profiles";
 import type { QuotaResult } from "./quota";
 import type { ProfileQuota } from "./types";
@@ -91,6 +92,14 @@ export function rememberActiveQuota(result: QuotaResult): void {
 
   const accountUuid = readLiveAccountUuid();
   if (!accountUuid) return;
+
+  // The cache carries no account, so a render from before the live login
+  // last changed may belong to the account switched away from: right after
+  // a switch it still holds the old account's figures, which were filed as
+  // the new one's. Refuse anything older than the change. A token refresh
+  // also counts as a change; that only delays filing to the next render.
+  const live = readCredentials();
+  if (!live || capturedMs < credentialsChangedAt(live)) return;
 
   const history = readQuotaHistory() ?? { version: 1 as const, accounts: {} };
   const previous = history.accounts[accountUuid];

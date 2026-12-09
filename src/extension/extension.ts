@@ -21,7 +21,7 @@ import {
   SUPPORTS_SECONDARY_SIDEBAR_CONTEXT_KEY,
   supportsSecondarySidebar,
 } from "./secondarySidebar";
-import { setEphemeralStorage, sweepOrphans } from "./ephemeralSession";
+import { setEphemeralStorage, sweepOrphans } from "../features/sessions/ephemeralSession";
 import { getWorkspace } from "./workspace";
 import {
   detectForeignProjectTap,
@@ -31,20 +31,23 @@ import {
   selfHealStatusline,
 } from "../features/account/statuslineInstall";
 import { warmModelCache } from "../features/account/models";
+import { startQuotaStatusBar } from "../features/account/quotaStatusBar";
 import { warmUsageAggregate } from "../features/account/projectStats";
 import {
   syncSessionTap,
   watchTerminalLinkingSetting,
 } from "../features/sessions/sessionTapPolicy";
+import { syncRenameHook, watchRenameSetting } from "../features/sessions/sessionRenamePolicy";
 import { startActiveSessionWatcher } from "../features/sessions/activeSessionWatcher";
 import { exportBrain } from "../features/brain/exporter";
 import { importBrain, previewConflicts, readManifest } from "../features/brain/importer";
 import { reportIssueCommand, runDiagnosticsCommand } from "../features/diagnostics/commands";
 import { initializeProfileVault, closeProfileVault } from "../features/account/profileVault";
 import { disposeSessionWorker } from "../features/sessions/sessionWorkerClient";
-import { recoverPendingSwitch } from "../features/account/liveSwitch";
 import { initializeAccountAudit, closeAccountAudit, withAccountAudit, auditAccountEvent, safeAccountErrorCode } from "../features/account/accountAudit";
 import { showAccountSwitchLog } from "./accountSwitchLog";
+import { CLAUDE_ENV } from "../core/config";
+import { watchClaudeConfigDirSetting } from "./claudeConfigDir";
 
 /**
  * Activate the Claude Manager extension.
@@ -76,23 +79,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     void vscode.window.showErrorMessage(message);
     throw new Error(message);
   }
+  // Claude paths were fixed when this bundle loaded; a later change to
+  // where Claude Code keeps its files needs a reload to take effect.
+  context.subscriptions.push(watchClaudeConfigDirSetting(CLAUDE_ENV));
   initializeAccountAudit(path.join(context.globalStorageUri.fsPath, "logs"), context.extension?.packageJSON?.version ?? "unknown");
   context.subscriptions.push({ dispose: closeAccountAudit });
   context.subscriptions.push({ dispose: disposeSessionWorker });
   context.subscriptions.push(vscode.commands.registerCommand("claudeManager.showAccountSwitchLog", showAccountSwitchLog));
-  // Initialize logging before storage so startup recovery errors are retained.
+  // Initialize logging before storage so vault errors are retained. A vault
+  // that cannot be unlocked disables saved accounts only: sessions, usage
+  // and settings keep working, and every account action reports the vault.
   await withAccountAudit("recovery", async () => {
     try {
       await initializeProfileVault(context.secrets, path.join(context.globalStorageUri.fsPath, "accounts"));
-      const recovery = recoverPendingSwitch();
-      auditAccountEvent(recovery.ok ? "operation_completed" : "operation_failed", {
-        stage: "activation", ...(recovery.ok ? {} : { code: safeAccountErrorCode(recovery.error) }),
-      });
-      if (!recovery.ok) void vscode.window.showErrorMessage(recovery.detail);
+      auditAccountEvent("operation_completed", { stage: "activation" });
     } catch (error) {
       auditAccountEvent("operation_failed", { stage: "activation", code: safeAccountErrorCode(error), reason: "unexpected_exception" });
-      void vscode.window.showErrorMessage(`Claude Code Manager Personal: ${error instanceof Error ? error.message : "Account storage could not be unlocked."}`);
-      throw error;
+      void vscode.window.showErrorMessage(`Claude Code Manager Personal: ${error instanceof Error ? error.message : "Account storage could not be unlocked."} Saved accounts are unavailable until this is fixed; everything else keeps working.`);
     }
   });
   context.subscriptions.push({ dispose: closeProfileVault });
@@ -111,8 +114,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // Wire persistent storage into the sessions commands module so the
   // export/import dialogs can remember the last folder the user chose.
   setSessionStorage(context.globalState);
-  // Ephemeral (temp) session cleanup: wire storage, then drain any
-  // pending entries left behind by a prior VS Code crash or reload.
+  // Ephemeral (temp) session cleanup: wire storage, then reclaim pending
+  // entries whose owning extension host died (crash, reload). The list is
+  // shared by every window, so entries another open window owns are kept.
   setEphemeralStorage(context.globalState);
   timedStep("sweepOrphans", sweepOrphans);
 
@@ -154,9 +158,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // how it was started. Gated on consent and idempotent; see
   // sessionTapPolicy. Failures must not block activation.
   if (!isAccountFocusedMode()) {
-    timedStep("syncSessionTap", () => syncSessionTap(path.join(__dirname)));
+    timedStep("syncSessionTap", () => syncSessionTap(path.join(__dirname), "activation"));
     context.subscriptions.push(watchTerminalLinkingSetting(path.join(__dirname)));
   }
+  // The rename hook hands sidebar renames to Claude Code. Same consent and
+  // failure rules as the tap above; see sessionRenamePolicy.
+  timedStep("syncRenameHook", () => syncRenameHook(path.join(__dirname), "activation"));
+  context.subscriptions.push(watchRenameSetting(path.join(__dirname)));
 
   const provider = new ClaudeSessionViewProvider(
     context.extensionUri,
@@ -216,6 +224,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
   );
 
+  // The explorer is an editor tab with its own document, so unlike the
+  // commands below it needs no sidebar focused first.
+  context.subscriptions.push(
+    vscode.commands.registerCommand("claudeManager.openExplorer", () => provider.openExplorer()),
+  );
+
   // Command Palette entry for "Claude Manager: Switch Account". Opens
   // the sidebar first so the webview exists to receive the message,
   // then fires the native QuickPick switcher. Works whether or not
@@ -227,15 +241,26 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
   );
 
-  // Force a full re-parse of every tab without recreating the webview.
-  // Surfaces in the command palette and through the toolbar button;
-  // both routes funnel into the provider's `reloadAll`. Focuses the
-  // sidebar first so a freshly-opened panel still receives the data
-  // push (no-op when the view is already visible).
+  // Replay the welcome tour, which otherwise plays once per install. Also
+  // reachable inside the panel (Config → Sidebar tabs, and the palette).
+  // Focuses the sidebar first so there is a panel to show it in.
+  context.subscriptions.push(
+    vscode.commands.registerCommand("claudeManager.showWelcomeTour", async () => {
+      await vscode.commands.executeCommand(`${focusViewId()}.focus`);
+      provider.showWelcomeTour();
+    }),
+  );
+
+  // Force a full re-parse of every tab and re-render the panel. Surfaces in
+  // the command palette and as the refresh icon in the view's title bar.
+  // Focuses the sidebar first so a freshly-opened panel still receives the
+  // data push (no-op when the view is already visible), and shows VS Code's
+  // own progress bar on that view while the re-parse runs.
   context.subscriptions.push(
     vscode.commands.registerCommand("claudeManager.reload", async () => {
-      await vscode.commands.executeCommand(`${focusViewId()}.focus`);
-      await provider.reloadAll();
+      const viewId = focusViewId();
+      await vscode.commands.executeCommand(`${viewId}.focus`);
+      await vscode.window.withProgress({ location: { viewId } }, () => provider.reloadAll());
     }),
   );
 
@@ -447,9 +472,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         if (summary.skipped.length) parts.push(`${summary.skipped.length} skipped`);
         const body = parts.length > 0 ? parts.join(" · ") : "Nothing to import";
         vscode.window.showInformationMessage(`Brain import complete — ${body}.`);
-        // Surface hook-path warnings separately so users can act on
-        // them without re-reading the summary toast. Only shown when
-        // the hook inspection actually flagged something.
+        // Surface warnings (hook commands naming paths missing here, an
+        // MCP merge ~/.claude.json refused) separately so users can act
+        // on them without re-reading the summary toast.
         if (summary.warnings.length > 0) {
           const lines = summary.warnings.slice(0, 5);
           const extra =
@@ -457,7 +482,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
               ? `\n(+${summary.warnings.length - 5} more)`
               : "";
           vscode.window.showWarningMessage(
-            "Imported settings reference paths that don't exist on this machine.",
+            "Brain import finished with warnings.",
             {
               modal: true,
               detail: lines.join("\n") + extra,
@@ -481,18 +506,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
   );
 
-  // Status bar item — click to open the Claude Manager sidebar.
-  // Note: VS Code status bar items only support built-in codicons ($(name)),
-  // not custom SVG/PNG icons. We use "sparkle" as the closest brand-fit icon.
-  const statusBarItem = vscode.window.createStatusBarItem(
-    vscode.StatusBarAlignment.Right,
-    100,
-  );
-  statusBarItem.text = "$(sparkle) Claude Code Manager";
-  statusBarItem.tooltip = "Open Claude Code Manager sidebar";
-  statusBarItem.command = "claudeManager.open";
-  statusBarItem.show();
-  context.subscriptions.push(statusBarItem);
+  // Status bar item — click to open the sidebar; shows live quota when
+  // the statusline tap has data.
+  startQuotaStatusBar(context);
 }
 
 /**

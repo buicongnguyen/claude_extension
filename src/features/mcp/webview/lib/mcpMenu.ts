@@ -21,13 +21,13 @@ export function canEditMcp(server: McpServer): boolean {
 }
 
 /**
- * Only project `.mcp.json` servers can be switched off. Claude Code's toggle
- * is the `disabledMcpjsonServers` / `enabledMcpjsonServers` arrays, which
- * govern project scope alone — a user-scope server is removed from
- * `~/.claude.json`, not disabled, and a plugin server is the plugin's.
+ * Every server Claude Code loads can be switched off for this project, as
+ * `/mcp` does — plugin servers included, since the switch lives in the
+ * project's config, not the plugin's. A server only in the legacy
+ * ~/.claude/mcp.json never loads, so it has no switch to offer.
  */
 export function canToggleMcp(server: McpServer): boolean {
-  return server.scope === "project";
+  return !server.legacyFile;
 }
 
 /**

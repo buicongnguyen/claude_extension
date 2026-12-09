@@ -1,7 +1,7 @@
 /** Explicit account binding for opaque tokens whose lineage cannot be established locally. */
 import * as vscode from "vscode";
 import { auditAccountEvent } from "../account/accountAudit";
-import { captureProfileUpdate, getActiveProfileSlug, listProfiles, updateProfile, switchProfile, type ProfileResult, type SavedProfile, type ProfileUpdateApproval } from "../account/profiles";
+import { captureProfileUpdate, listProfiles, updateProfile, switchProfile, type ProfileResult, type SavedProfile, type ProfileUpdateApproval } from "../account/profiles";
 
 type ConfirmedProfileResult = ProfileResult<SavedProfile> & { cancelled?: true };
 
@@ -19,7 +19,7 @@ async function runWithConfirmation(
   auditAccountEvent("identity_confirmation_requested", { stage: "identity_confirmation" });
   const choice = await vscode.window.showWarningMessage(
     `Save the changed login as ${profile?.email || profile?.label || slug}?`,
-    { modal: true, detail: "Both login tokens changed, so Manager cannot tell whether Claude refreshed this account or you signed into another one. The displayed account name comes from local files and may be stale. Finish any login in progress. Continue only if you know this is the same account you saved here; otherwise cancel and save the new account separately." },
+    { modal: true, detail: "The login tokens changed moments ago, so Manager cannot yet tell whether Claude refreshed this account or you signed into another one. The displayed account name comes from local files and may be stale. Finish any login in progress. Continue only if you know this is the same account you saved here; otherwise cancel and save the new account separately." },
     "Confirm same account",
   );
   if (choice !== "Confirm same account") {
@@ -33,6 +33,7 @@ async function runWithConfirmation(
 export function updateProfileWithConfirmation(slug: string): Promise<ConfirmedProfileResult> {
   return runWithConfirmation((approval) => updateProfile(slug, approval), () => slug);
 }
-export function switchProfileWithConfirmation(slug: string): Promise<ConfirmedProfileResult> {
-  return runWithConfirmation((approval) => switchProfile(slug, approval), () => getActiveProfileSlug());
+/** Switching never asks: the engine captures the outgoing login only once its owner is certain. */
+export async function switchProfileWithConfirmation(slug: string): Promise<ConfirmedProfileResult> {
+  return switchProfile(slug);
 }

@@ -23,6 +23,7 @@ vi.mock("fs", () => {
   };
   const enoent = (): never => fail("ENOENT");
   return {
+    existsSync: (p: string): boolean => p in vfs.files,
     readFileSync: (p: string): string => vfs.files[p] ?? enoent(),
     lstatSync: (p: string): { isFile: () => boolean; mode: number } => {
       if (!Object.hasOwn(vfs.files, p)) enoent();
@@ -62,6 +63,13 @@ vi.mock("fs", () => {
 
 vi.mock("../profiles", () => ({
   readLiveAccountUuid: (): string => identity.uuid,
+}));
+
+/** When the live login last changed (a switch, /login or token refresh). */
+const login = vi.hoisted(() => ({ changedAt: 0, signedIn: true }));
+vi.mock("../credentials", () => ({
+  readCredentials: () => (login.signedIn ? { raw: "{}", hash: "h", source: { kind: "file", locator: "x" } } : null),
+  credentialsChangedAt: () => login.changedAt,
 }));
 
 import { readProfileQuota, readQuotaHistory, rememberActiveQuota } from "../quotaHistory";
@@ -105,6 +113,8 @@ beforeEach(() => {
   vfs.descriptors.clear();
   vfs.nextFd = 100;
   identity.uuid = "acct-a";
+  login.changedAt = 0;
+  login.signedIn = true;
 });
 
 describe("rememberActiveQuota", () => {
@@ -141,6 +151,27 @@ describe("rememberActiveQuota", () => {
     rememberActiveQuota(reading("2026-09-14T12:00:00.000Z", 80));
     rememberActiveQuota(reading("2026-09-14T09:00:00.000Z", 20));
     expect(readProfileQuota("acct-a")?.sevenDayPercent).toBe(80);
+  });
+
+  it("never files the previous account's figures under the one just switched to (P3)", () => {
+    // Account A renders at 10:00. At 10:30 the user switches to B; the
+    // machine-wide cache still holds A's 10:00 render, stamped with no account.
+    rememberActiveQuota(reading("2026-09-14T10:00:00.000Z", 95));
+    identity.uuid = "acct-b";
+    login.changedAt = Date.parse("2026-09-14T10:30:00.000Z");
+    rememberActiveQuota(reading("2026-09-14T10:00:00.000Z", 95));
+    expect(readProfileQuota("acct-b")).toBeNull();
+
+    // B's own first render is filed as usual.
+    rememberActiveQuota(reading("2026-09-14T10:40:00.000Z", 7));
+    expect(readProfileQuota("acct-b")?.sevenDayPercent).toBe(7);
+    expect(readProfileQuota("acct-a")?.sevenDayPercent).toBe(95);
+  });
+
+  it("files nothing while the login cannot be read", () => {
+    login.signedIn = false;
+    rememberActiveQuota(reading("2026-09-14T10:00:00.000Z"));
+    expect(readQuotaHistory()).toBeNull();
   });
 
   it("ignores a failed read", () => {

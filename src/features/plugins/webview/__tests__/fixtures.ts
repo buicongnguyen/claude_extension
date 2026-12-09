@@ -4,6 +4,7 @@
  * sources, real `name@marketplace` ids.
  */
 import type {
+  AvailablePlugin,
   MarketplaceEntry,
   PluginEntry,
   PluginPolicyEntry,
@@ -16,6 +17,7 @@ export function plugin(overrides: Partial<PluginEntry> = {}): PluginEntry {
     id: "caveman@caveman",
     name: "caveman",
     marketplace: "caveman",
+    synced: false,
     description: "Talk like caveman. Cut 65% output tokens.",
     version: "0d95a81d35a9",
     installPath: "/home/dev/.claude/plugins/cache/caveman/caveman/0d95a81d35a9",
@@ -31,6 +33,23 @@ export function plugin(overrides: Partial<PluginEntry> = {}): PluginEntry {
     ...overrides,
   };
 }
+
+/**
+ * Synced from the signed-in claude.ai account — the shape `buildPluginsData`
+ * gives a `plugins/synced/<bucket>/design` install with no settings entry.
+ */
+export const syncedPlugin: PluginEntry = plugin({
+  id: "design@synced",
+  name: "design",
+  marketplace: "claude.ai",
+  synced: true,
+  description: "Accelerate design workflows — critique, design system management, UX writing.",
+  version: "1.2.0",
+  installPath:
+    "/home/dev/.claude/plugins/synced/9fed4216-cef8-4112-a5f1-f6d81fd0cc9b_37a1ad5d-577a-4eda-999e-63a49f2c7ef8/design",
+  decidedBy: null,
+  declaredIn: [],
+});
 
 /** Installed, but no settings file mentions it. */
 export const notEnabled: PluginEntry = plugin({
@@ -120,6 +139,21 @@ export function policyEntry(overrides: Partial<PluginPolicyEntry> = {}): PluginP
   };
 }
 
+/** A plugin a marketplace offers, shaped as the host's catalog join emits it. */
+export function availablePlugin(overrides: Partial<AvailablePlugin> = {}): AvailablePlugin {
+  return {
+    id: "swift-lsp@claude-plugins-official",
+    name: "swift-lsp",
+    marketplace: "claude-plugins-official",
+    description: "Swift language server for code intelligence.",
+    category: "development",
+    author: "Anthropic",
+    homepage: "https://github.com/anthropics/claude-plugins-official",
+    installed: false,
+    ...overrides,
+  };
+}
+
 /** A whole snapshot with one of everything worth showing. */
 export function snapshot(overrides: Partial<PluginsData> = {}): PluginsData {
   return {
@@ -136,6 +170,19 @@ export function snapshot(overrides: Partial<PluginsData> = {}): PluginsData {
       }),
     ],
     policy: [policyEntry()],
+    available: [
+      availablePlugin(),
+      availablePlugin({
+        id: "caveman@caveman",
+        name: "caveman",
+        marketplace: "caveman",
+        description: "Talk like caveman. Cut 65% output tokens.",
+        category: "",
+        author: "",
+        homepage: "",
+        installed: true,
+      }),
+    ],
     errors: [],
     ...overrides,
   };

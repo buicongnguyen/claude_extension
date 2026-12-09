@@ -31,6 +31,37 @@ export interface ProfileRowText {
 }
 
 /**
+ * Claude Code warns about a login once its refresh token has three days or
+ * less left; the switcher uses the same threshold so the two agree.
+ */
+const LOGIN_EXPIRY_WARN_MS = 3 * 86_400_000;
+
+/** Whether a saved login can no longer sign in. False when the expiry is unrecorded. */
+function isLoginExpired(refreshTokenExpiresAt: number, now: number = Date.now()): boolean {
+  return refreshTokenExpiresAt > 0 && refreshTokenExpiresAt <= now;
+}
+
+/**
+ * A saved login's remaining life, worded for a switcher row, or "" while it
+ * has more than three days left (or the CLI never recorded it). The access
+ * token's own expiry is not this — it refreshes silently every few hours;
+ * the refresh token's is the one that forces a fresh `/login`.
+ */
+function describeLoginExpiry(refreshTokenExpiresAt: number, now: number = Date.now()): string {
+  if (!refreshTokenExpiresAt) return "";
+  if (isLoginExpired(refreshTokenExpiresAt, now)) return "login expired — sign in again";
+  const left = refreshTokenExpiresAt - now;
+  if (left > LOGIN_EXPIRY_WARN_MS) return "";
+  const days = Math.max(1, Math.ceil(left / 86_400_000));
+  return `login expires in ${days} day${days === 1 ? "" : "s"}`;
+}
+
+/** `Switch failed: <detail>.` without doubling a period the detail already ends with. */
+function switchFailureMessage(detail: string): string {
+  return `Switch failed: ${detail}${/[.!?]$/.test(detail) ? "" : "."}`;
+}
+
+/**
  * Text for one account row.
  *
  * The description carries what decides the click: whether this is where
@@ -50,6 +81,7 @@ export function profileRowText(
   const status = flags.isActive ? "Active" : flags.isDuplicate ? "Duplicate" : "";
   const quota = describeProfileQuota(profile.lastQuota ?? null, now);
   const reminder = flags.isActive && flags.needsUpdate ? "Saved login needs updating" : savedLoginReminder(profile.savedAt, flags.isActive, now);
+  const expiry = describeLoginExpiry(profile.refreshTokenExpiresAt, now);
   const meta: string[] = [];
   if (profile.email) meta.push(profile.email);
   if (profile.subscriptionType) meta.push(profile.subscriptionType);
@@ -57,7 +89,7 @@ export function profileRowText(
   if (flags.isDuplicate) meta.push("duplicate — remove if unused");
   meta.push(formatSavedLoginTime(profile.savedAt, now));
   return {
-    description: [status, quota, reminder].filter(Boolean).join(" · "),
+    description: [status, expiry, quota, reminder].filter(Boolean).join(" · "),
     // Every row keeps a `detail` so native row heights match.
     detail: meta.join(" · ") || "Saved profile",
   };
@@ -271,12 +303,22 @@ export async function openAccountSwitcher(ctx: AccountSwitcherContext): Promise<
           picker.dispose();
           const targetProfile = savedProfiles.find((p) => p.slug === slug);
           auditAccountEvent("confirmation_requested", { stage });
+          // An expired login still switches — the identity and tokens land —
+          // but Claude Code cannot use them and will ask for /login. Say so
+          // before, not after, so the user can pick a working account instead.
+          const expired = !!targetProfile && isLoginExpired(targetProfile.refreshTokenExpiresAt);
+          const confirmButton = expired ? "Switch anyway" : "Switch";
           const confirm = await vscode.window.showWarningMessage(
-            "Switch Claude account?",
-            { modal: true, detail: buildSwitchConfirmDetail(targetProfile) },
-            "Switch",
+            expired ? "This saved login has expired." : "Switch Claude account?",
+            {
+              modal: true,
+              detail: expired
+                ? `Switching works, but Claude Code will ask you to sign in as ${targetProfile.email || targetProfile.label} before it can be used. ${buildSwitchConfirmDetail(targetProfile)}`
+                : buildSwitchConfirmDetail(targetProfile),
+            },
+            confirmButton,
           );
-          if (confirm !== "Switch") {
+          if (confirm !== confirmButton) {
             auditAccountEvent("operation_cancelled", { stage, reason: "user_cancelled" });
             return;
           }
@@ -321,7 +363,7 @@ export async function openAccountSwitcher(ctx: AccountSwitcherContext): Promise<
             if (!result.cancelled) {
               stage = "notification";
               const action = await vscode.window.showErrorMessage(
-                "Switch failed: " + (result.detail ?? result.error) + ".", "Open switch log",
+                switchFailureMessage(result.detail ?? result.error), "Open switch log",
               );
               if (action === "Open switch log") {
                 await vscode.commands.executeCommand("claudeManager.showAccountSwitchLog");

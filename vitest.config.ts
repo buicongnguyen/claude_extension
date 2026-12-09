@@ -11,10 +11,20 @@ export default defineConfig({
   test: {
     globals: true,
     environment: "node",
-    setupFiles: ["src/__tests__/safeTestHome.ts"],
     // Collect both legacy __tests__/ suites and CDD co-located *.test.* files
     // that live next to the component they cover (FSD/CDD layout).
     include: ["src/**/*.test.{ts,tsx}"],
+    // Keep every suite away from the real macOS Keychain and from a
+    // developer's exported CLAUDE_CONFIG_DIR, and give happy-dom the drag
+    // event properties every browser has; see each file.
+    // safeTestHome first: every suite runs against a temporary home, never
+    // the developer's real ~/.claude logins.
+    setupFiles: [
+      "src/__tests__/safeTestHome.ts",
+      "src/__mocks__/keychainGuard.ts",
+      "src/__mocks__/claudeEnvGuard.ts",
+      "src/__mocks__/dragEventProps.ts",
+    ],
     coverage: {
       provider: "v8",
       include: ["src/**/*.ts"],

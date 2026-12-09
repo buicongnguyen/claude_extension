@@ -44,6 +44,15 @@ describe("bounded worker client", () => {
     state.workers[0].emit("error", new Error("Worker reached memory limit")); await checks;
     const retry = parseSessionsAsync(); expect(state.workers).toHaveLength(2); reply([], 1); await retry;
   });
+  it("fails only the request that threw and keeps the worker for the rest (S3)", async () => {
+    const broken = parseSessionDetailAsync("unreadable"); const next = parseSessionDetailAsync("fine");
+    const check = expect(broken).rejects.toThrow("could not be loaded");
+    const w = state.workers[0]; const request = w.postMessage.mock.calls.at(-1)[0];
+    w.emit("message", { id: request.id, ok: false }); await check;
+    reply({ id: "fine" }); expect(await next).toEqual({ id: "fine" });
+    expect(state.workers).toHaveLength(1);
+    expect(w.terminate).not.toHaveBeenCalled();
+  });
   it("terminates a stalled request without parsing in the host", async () => {
     const work = parseSessionsAsync(); const check = expect(work).rejects.toThrow("stopped safely");
     await vi.advanceTimersByTimeAsync(60_001); await check;

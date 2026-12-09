@@ -3,10 +3,12 @@ const state = vi.hoisted(() => ({ active: "saved" as string | null, hash: "saved
 vi.mock("../profiles", () => ({
   readProfileListing: () => ({ profiles: [{ slug: "saved", credentialsHash: "saved-hash", accountUuid: "alice", email: "alice@example.test" }], issues: [] }),
   getActiveProfileSlug: () => state.active,
+  // Saved hashes cover only the account tokens; the parser compares with this.
+  liveTokenHash: () => state.hash,
 }));
 vi.mock("../credentials", () => ({ readCredentials: () => state.hash ? { hash: state.hash, blob: { claudeAiOauth: {} }, source: { kind: "file" } } : null }));
 vi.mock("../models", () => ({ discoverModelsFromCli: () => [] }));
-vi.mock("../claudeJsonCache", () => ({ readClaudeJsonParsed: () => ({ oauthAccount: { accountUuid: state.uuid, emailAddress: state.uuid + "@example.test", displayName: state.uuid }, userID: "device" }) }));
+vi.mock("../../../core/claudeJsonCache", () => ({ readClaudeJsonParsed: () => ({ oauthAccount: { accountUuid: state.uuid, emailAddress: state.uuid + "@example.test", displayName: state.uuid }, userID: "device" }) }));
 import { setAccountFocusedMode } from "../../../core/workloadPolicy";
 import { parseAccountData } from "../parser";
 beforeEach(() => { state.active = "saved"; state.hash = "saved-hash"; state.uuid = "alice"; setAccountFocusedMode(true); });

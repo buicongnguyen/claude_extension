@@ -13,10 +13,30 @@ const opts = {
   platform: "node",
   target: "node20",
   format: "cjs",
-  outfile: "dist/extension.js",
+  outfile: "dist/extension-main.js",
   external: ["vscode"],
   minify: true,
   sourcemap: "external",
+  logLevel: "info",
+};
+
+/**
+ * The entry VS Code loads (`main` in package.json). It resolves Claude
+ * Code's config dir from the `claudeCode.environmentVariables` setting
+ * before requiring the main bundle above, whose Claude paths are fixed
+ * when it loads — see src/extension/entry.ts. The main bundle is external
+ * so it is required at activation, not inlined and evaluated up front.
+ */
+const entryOpts = {
+  entryPoints: ["src/extension/entry.ts"],
+  bundle: true,
+  platform: "node",
+  target: "node20",
+  format: "cjs",
+  outfile: "dist/extension.js",
+  external: ["vscode", "./extension-main.js"],
+  minify: true,
+  sourcemap: false,
   logLevel: "info",
 };
 
@@ -58,6 +78,19 @@ const sessionTapOpts = {
   logLevel: "info",
 };
 
+/**
+ * Rename hook tap — a tiny Node script Claude CLI runs on SessionStart and
+ * UserPromptSubmit. Hands a rename made in the sidebar to Claude Code as the
+ * hook's `sessionTitle`, so the CLI renames the session itself. Same
+ * bundling rationale as the statusline tap above.
+ */
+const renameTapOpts = {
+  ...sessionTapOpts,
+  entryPoints: ["src/features/sessions/sessionRenameTap.ts"],
+  outfile: "dist/session-rename-tap.js",
+};
+
+/** Fork: the session-list worker, run off the extension host thread. */
 const sessionWorkerOpts = {
   ...opts,
   entryPoints: ["src/features/sessions/sessionWorker.ts"],
@@ -67,11 +100,27 @@ const sessionWorkerOpts = {
 
 if (watch) {
   const ctx = await context(opts);
+  const entryCtx = await context(entryOpts);
   const tapCtx = await context(tapOpts);
   const sessionCtx = await context(sessionTapOpts);
+  const renameCtx = await context(renameTapOpts);
   const workerCtx = await context(sessionWorkerOpts);
-  await Promise.all([ctx.watch(), tapCtx.watch(), sessionCtx.watch(), workerCtx.watch()]);
+  await Promise.all([
+    ctx.watch(),
+    entryCtx.watch(),
+    tapCtx.watch(),
+    sessionCtx.watch(),
+    renameCtx.watch(),
+    workerCtx.watch(),
+  ]);
   console.log("build-extension: watching for changes…");
 } else {
-  await Promise.all([build(opts), build(tapOpts), build(sessionTapOpts), build(sessionWorkerOpts)]);
+  await Promise.all([
+    build(opts),
+    build(entryOpts),
+    build(tapOpts),
+    build(sessionTapOpts),
+    build(renameTapOpts),
+    build(sessionWorkerOpts),
+  ]);
 }

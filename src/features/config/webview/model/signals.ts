@@ -43,8 +43,22 @@ export function _resetConfigState(): void {
  * because Account needs the same behaviour; the prefix stops two tabs that
  * both have a section called "permissions" from folding each other's.
  */
+/**
+ * Sections that open folded. The tab opens on the two people come for most,
+ * model and permissions; the rest are each one click away instead of a long
+ * column of every control at once.
+ */
+const COLLAPSED_BY_DEFAULT: ReadonlySet<string> = new Set([
+  "context",
+  "git",
+  "interface",
+  "tabs",
+  "history",
+  "backup",
+]);
+
 export function isSectionCollapsed(id: string): boolean {
-  return isSectionCollapsedShared(`config:${id}`);
+  return isSectionCollapsedShared(`config:${id}`, COLLAPSED_BY_DEFAULT.has(id));
 }
 
 export function toggleSection(id: string): void {

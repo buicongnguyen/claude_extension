@@ -15,7 +15,7 @@ vi.mock("fs", async () => {
   return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
 });
 import { addMcpServer, updateMcpServer, deleteMcpServer, globalMcpFileFor } from "../parser";
-import { CONFIG_LOCK } from "../../account/claudeLocks";
+import { CONFIG_LOCK } from "../../../core/claudeLocks";
 const config = path.join(HOME, ".claude.json");
 beforeEach(() => {
   vi.restoreAllMocks();
@@ -36,7 +36,7 @@ describe("global MCP mutation safety", () => {
     });
     const input = { name: "server", scope: "global", transport: "stdio", command: "updated" };
     const ok = operation === "add" ? addMcpServer({ ...input, name: "new" }).ok
-      : operation === "update" ? updateMcpServer("server", input).ok : deleteMcpServer("server", "global");
+      : operation === "update" ? updateMcpServer("server", input).ok : deleteMcpServer("server", "global").ok;
     await finished;
     expect(ok).toBe(true);
     const actual = JSON.parse(fs.readFileSync(config, "utf8"));
@@ -81,7 +81,10 @@ describe("global MCP mutation safety", () => {
   it("never deletes global configuration when project scope has no workspace", () => {
     const raw = JSON.stringify({ userID: "fake-account", mcpServers: { server: { command: "keep" } } });
     fs.writeFileSync(config, raw);
-    expect(deleteMcpServer("server", "project", undefined)).toBe(false);
+    expect(deleteMcpServer("server", "project", undefined)).toEqual({
+      ok: false,
+      error: "Cannot write to project scope without a workspace.",
+    });
     expect(fs.readFileSync(config, "utf8")).toBe(raw);
     expect(fs.existsSync(CONFIG_LOCK.dir)).toBe(false);
   });
@@ -97,7 +100,7 @@ describe("global MCP mutation safety", () => {
     const actual = JSON.parse(fs.readFileSync(legacy, "utf8"));
     expect(Object.hasOwn(actual.mcpServers, name)).toBe(true);
     expect(actual.mcpServers[name]).toEqual({ command: "updated" });
-    expect(deleteMcpServer(name, "global")).toBe(true);
+    expect(deleteMcpServer(name, "global")).toEqual({ ok: true });
     expect(Object.hasOwn(JSON.parse(fs.readFileSync(legacy, "utf8")).mcpServers, name)).toBe(false);
     expect(fs.readFileSync(config, "utf8")).toBe(canonical);
   });

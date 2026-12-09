@@ -8,8 +8,7 @@
  */
 import * as fs from "fs";
 import * as path from "path";
-import * as os from "os";
-import { CLAUDE_DIR } from "../../core/config";
+import { CLAUDE_DIR, CLAUDE_JSON_FILE } from "../../core/config";
 import { writeZip, type ZipEntry } from "./zip";
 import { GLOBAL_FILES, GLOBAL_DIRS, PROJECT_FILES, PROJECT_DIRS, resolveBrainPath, resolveUnlinkedPath, type BrainSection } from "./surfaces";
 
@@ -46,7 +45,8 @@ function walkFiles(dir: string, out: string[]): void {
  * machine-specific state and should NOT end up in a shared brain.
  */
 function readGlobalMcpServers(): string | null {
-  const claudeJson = resolveUnlinkedPath(os.homedir(), ".claude.json");
+  // Upstream's config-dir-aware path, refused when it or a parent is a link.
+  const claudeJson = resolveUnlinkedPath(path.dirname(CLAUDE_JSON_FILE), path.basename(CLAUDE_JSON_FILE));
   if (!claudeJson) return null;
   try {
     const raw = fs.readFileSync(claudeJson, "utf-8");

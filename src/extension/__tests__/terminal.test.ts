@@ -2,13 +2,30 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import * as vscode from "vscode";
 import type { MockTerminal } from "../../__mocks__/vscode";
-import { _fireShellExecutionStart, _fireShellIntegrationChange } from "../../__mocks__/vscode";
 import {
+  _fireShellExecutionEnd,
+  _fireShellExecutionStart,
+  _fireShellIntegrationChange,
+} from "../../__mocks__/vscode";
+import {
+  chainCommands,
   createTerminal,
   initTerminalReuseGuard,
   runInTerminal,
+  shellFamily,
   validateGitRef,
 } from "../terminal";
+
+/** Run `fn` with `vscode.env.shell` set to `shell`, restoring it after. */
+function withShell(shell: string, fn: () => void): void {
+  const original = vscode.env.shell;
+  (vscode.env as { shell: string }).shell = shell;
+  try {
+    fn();
+  } finally {
+    (vscode.env as { shell: string }).shell = original;
+  }
+}
 
 function makeTerminal(overrides: Partial<MockTerminal> = {}): MockTerminal {
   const t: MockTerminal = {
@@ -56,6 +73,26 @@ describe("createTerminal — reuse", () => {
 
     expect(term).toBe(existing);
     expect(vscode.window.terminals).toHaveLength(1);
+  });
+
+  it("passes no name for an unnamed terminal, so the tab follows the CLI's title", () => {
+    // With keepSessionNames on, any API name is a static title: a new chat
+    // labelled "Claude" never picked up its session title.
+    const spy = vi.spyOn(vscode.window, "createTerminal");
+
+    createTerminal(undefined, "/repo");
+
+    expect(spy.mock.calls[0][0]).not.toHaveProperty("name");
+  });
+
+  it("never reuses a terminal when no name is requested", () => {
+    const idle = makeTerminal({ name: "zsh" });
+    vscode.window.terminals.push(idle);
+
+    const term = createTerminal();
+
+    expect(term).not.toBe(idle);
+    expect(vscode.window.terminals).toHaveLength(2);
   });
 
   it("does not adopt an idle terminal belonging to something else", () => {
@@ -112,6 +149,81 @@ describe("createTerminal — reuse", () => {
     // isInteractedWith stays false in the mock because sendText doesn't flip
     // it — which is exactly the edge case the WeakSet guard exists for.
     expect(vscode.window.terminals).toHaveLength(2);
+  });
+});
+
+/**
+ * The `claude` we launch must write where we read. The config dir can come
+ * from the official extension's setting, which no terminal inherits, so it
+ * is passed explicitly — and only then, so the default launch is unchanged.
+ */
+describe("createTerminal — Claude config dir", () => {
+  it("passes no env for the default ~/.claude", () => {
+    const term = createTerminal("Claude");
+    expect((term.createOptions as Record<string, unknown>).env).toBeUndefined();
+  });
+
+  it("passes the custom CLAUDE_CONFIG_DIR this window resolved", async () => {
+    process.env.CLAUDE_CONFIG_DIR = "/work/claude";
+    try {
+      vi.resetModules();
+      const fresh = await import("../terminal");
+      const term = fresh.createTerminal("Claude");
+      expect((term as unknown as MockTerminal).createOptions).toMatchObject({
+        env: { CLAUDE_CONFIG_DIR: "/work/claude" },
+      });
+    } finally {
+      delete process.env.CLAUDE_CONFIG_DIR;
+    }
+  });
+
+  /** Load terminal.ts with a custom config dir, bound to a fresh vscode mock. */
+  async function withCustomDir(
+    run: (fresh: typeof import("../terminal"), freshVscode: typeof vscode) => void,
+  ): Promise<void> {
+    process.env.CLAUDE_CONFIG_DIR = "/work/claude";
+    try {
+      vi.resetModules();
+      const freshVscode = await import("vscode");
+      (freshVscode.window as { terminals: MockTerminal[] }).terminals = [];
+      run(await import("../terminal"), freshVscode);
+    } finally {
+      delete process.env.CLAUDE_CONFIG_DIR;
+    }
+  }
+
+  it("does not reuse a hand-opened terminal that lacks the custom dir", async () => {
+    await withCustomDir((fresh, freshVscode) => {
+      const handOpened = makeTerminal({ name: "Claude" });
+      freshVscode.window.terminals.push(handOpened);
+      const term = fresh.createTerminal("Claude");
+      expect(term).not.toBe(handOpened);
+      expect((term as unknown as MockTerminal).createOptions).toMatchObject({
+        env: { CLAUDE_CONFIG_DIR: "/work/claude" },
+      });
+    });
+  });
+
+  it("reuses an idle terminal created with the same custom dir", async () => {
+    await withCustomDir((fresh, freshVscode) => {
+      const ours = makeTerminal({
+        name: "Claude",
+        creationOptions: { name: "Claude", env: { CLAUDE_CONFIG_DIR: "/work/claude" } },
+      });
+      freshVscode.window.terminals.push(ours);
+      expect(fresh.createTerminal("Claude")).toBe(ours);
+    });
+  });
+
+  it("does not reuse one created with a different dir", async () => {
+    await withCustomDir((fresh, freshVscode) => {
+      const other = makeTerminal({
+        name: "Claude",
+        creationOptions: { name: "Claude", env: { CLAUDE_CONFIG_DIR: "/elsewhere" } },
+      });
+      freshVscode.window.terminals.push(other);
+      expect(fresh.createTerminal("Claude")).not.toBe(other);
+    });
   });
 });
 
@@ -185,6 +297,20 @@ describe("createTerminal — cwd handling", () => {
     // slashes work in bash, zsh, cmd, powershell, and git-bash alike.
     expect(empty.sentText).toEqual([]);
     expect(vscode.window.terminals).toHaveLength(2);
+  });
+
+  it("opens a new terminal on cmd too, so no `cd /d` is ever typed", () => {
+    const empty = makeTerminal({ name: "Claude" });
+    vscode.window.terminals.push(empty);
+
+    let term: ReturnType<typeof createTerminal> | undefined;
+    withShell("C:\\Windows\\System32\\cmd.exe", () => {
+      term = createTerminal("Claude", "D:\\work\\project");
+    });
+
+    expect(empty.sentText).toEqual([]);
+    expect(term).not.toBe(empty);
+    expect((term as unknown as MockTerminal).createOptions?.cwd).toBe("D:\\work\\project");
   });
 
   it("does not send `cd` when no cwd is provided", () => {
@@ -377,18 +503,27 @@ describe("terminal tab icon", () => {
 });
 
 describe("runInTerminal", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    return () => vi.useRealTimers();
+  });
+
   it("sends immediately when shellIntegration is already active", () => {
     const term = makeTerminal({ shellIntegration: {} });
     runInTerminal(term as unknown as vscode.Terminal, "claude");
     expect(term.sentText).toEqual(["claude"]);
   });
 
-  it("waits for shell integration to activate before sending", () => {
+  it("waits for shell integration, then a quiet settle window, before sending", () => {
     const term = makeTerminal();
     runInTerminal(term as unknown as vscode.Terminal, "claude");
     expect(term.sentText).toEqual([]);
 
     _fireShellIntegrationChange(term);
+    vi.advanceTimersByTime(499);
+    expect(term.sentText).toEqual([]);
+
+    vi.advanceTimersByTime(1);
     expect(term.sentText).toEqual(["claude"]);
   });
 
@@ -398,68 +533,199 @@ describe("runInTerminal", () => {
     runInTerminal(term as unknown as vscode.Terminal, "claude");
 
     _fireShellIntegrationChange(other);
+    vi.advanceTimersByTime(500);
     expect(term.sentText).toEqual([]);
 
     _fireShellIntegrationChange(term);
+    vi.advanceTimersByTime(500);
     expect(term.sentText).toEqual(["claude"]);
   });
 
-  it("sends anyway once the timeout elapses, if integration never activates", () => {
-    vi.useFakeTimers();
+  it("holds the command until a venv activation running at terminal open finishes", () => {
+    // The Python Environments extension waits for the same integration event,
+    // then runs `source .venv/bin/activate` via executeCommand. Sending while
+    // that runs types one command into the other.
+    const term = makeTerminal();
+    runInTerminal(term as unknown as vscode.Terminal, "claude");
+    _fireShellIntegrationChange(term);
+
+    vi.advanceTimersByTime(200);
+    _fireShellExecutionStart(term);
+    vi.advanceTimersByTime(3000);
+    expect(term.sentText).toEqual([]);
+
+    _fireShellExecutionEnd(term);
+    vi.advanceTimersByTime(499);
+    expect(term.sentText).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(term.sentText).toEqual(["claude"]);
+  });
+
+  it("restarts the settle window when an activator chains a second command", () => {
+    const term = makeTerminal();
+    runInTerminal(term as unknown as vscode.Terminal, "claude");
+    _fireShellIntegrationChange(term);
+
+    _fireShellExecutionStart(term);
+    _fireShellExecutionEnd(term);
+    vi.advanceTimersByTime(300);
+    _fireShellExecutionStart(term);
+    vi.advanceTimersByTime(300);
+    expect(term.sentText).toEqual([]);
+
+    _fireShellExecutionEnd(term);
+    vi.advanceTimersByTime(500);
+    expect(term.sentText).toEqual(["claude"]);
+  });
+
+  it("ignores shell executions in other terminals while settling", () => {
+    const term = makeTerminal();
+    const other = makeTerminal({ name: "other" });
+    runInTerminal(term as unknown as vscode.Terminal, "claude");
+    _fireShellIntegrationChange(term);
+
+    _fireShellExecutionStart(other);
+    vi.advanceTimersByTime(500);
+    expect(term.sentText).toEqual(["claude"]);
+  });
+
+  it("sends anyway once the idle cap elapses, if an execution never ends", () => {
+    const term = makeTerminal();
+    runInTerminal(term as unknown as vscode.Terminal, "claude");
+    _fireShellIntegrationChange(term);
+    _fireShellExecutionStart(term);
+
+    vi.advanceTimersByTime(9999);
+    expect(term.sentText).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(term.sentText).toEqual(["claude"]);
+
+    // Late end event after the cap must not re-send.
+    _fireShellExecutionEnd(term);
+    vi.advanceTimersByTime(500);
+    expect(term.sentText).toEqual(["claude"]);
+  });
+
+  it("sends anyway just after VS Code's 5 s integration timeout, if integration never activates", () => {
+    const term = makeTerminal();
+    runInTerminal(term as unknown as vscode.Terminal, "claude");
+
+    // Python Envs falls back to sendText at 5000 ms; we must come after it.
+    vi.advanceTimersByTime(5499);
+    expect(term.sentText).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(term.sentText).toEqual(["claude"]);
+  });
+
+  it("falls back after the user's own shellIntegration.timeout", () => {
+    setConfig({ "shellIntegration.timeout": 8000 });
+    const term = makeTerminal();
+    runInTerminal(term as unknown as vscode.Terminal, "claude");
+
+    vi.advanceTimersByTime(8499);
+    expect(term.sentText).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(term.sentText).toEqual(["claude"]);
+  });
+
+  it("floors a tiny configured timeout at 500 ms, as VS Code does", () => {
+    setConfig({ "shellIntegration.timeout": 0 });
+    const term = makeTerminal();
+    runInTerminal(term as unknown as vscode.Terminal, "claude");
+
+    vi.advanceTimersByTime(999);
+    expect(term.sentText).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(term.sentText).toEqual(["claude"]);
+  });
+
+  it("falls back after 2 s (+ margin) when shell integration is turned off", () => {
+    setConfig({ "shellIntegration.enabled": false });
+    const term = makeTerminal();
+    runInTerminal(term as unknown as vscode.Terminal, "claude");
+
+    vi.advanceTimersByTime(2499);
+    expect(term.sentText).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(term.sentText).toEqual(["claude"]);
+  });
+
+  it("falls back after 3 s (+ margin) with integration off over a remote", () => {
+    setConfig({ "shellIntegration.enabled": false });
+    (vscode.env as { remoteName?: string }).remoteName = "ssh-remote";
     try {
       const term = makeTerminal();
       runInTerminal(term as unknown as vscode.Terminal, "claude");
-      expect(term.sentText).toEqual([]);
 
-      vi.advanceTimersByTime(2500);
+      vi.advanceTimersByTime(3499);
+      expect(term.sentText).toEqual([]);
+      vi.advanceTimersByTime(1);
       expect(term.sentText).toEqual(["claude"]);
     } finally {
-      vi.useRealTimers();
+      (vscode.env as { remoteName?: string }).remoteName = undefined;
     }
   });
 
-  it("does not send twice if the event fires just before the timeout", () => {
-    vi.useFakeTimers();
-    try {
+  it("waits only briefly on a shell VS Code cannot integrate with", () => {
+    withShell("C:\\Windows\\System32\\cmd.exe", () => {
       const term = makeTerminal();
       runInTerminal(term as unknown as vscode.Terminal, "claude");
 
-      _fireShellIntegrationChange(term);
       vi.advanceTimersByTime(2500);
-
       expect(term.sentText).toEqual(["claude"]);
-    } finally {
-      vi.useRealTimers();
-    }
+    });
+  });
+
+  it("does not send twice if the integration event fires before the timeout", () => {
+    const term = makeTerminal();
+    runInTerminal(term as unknown as vscode.Terminal, "claude");
+
+    _fireShellIntegrationChange(term);
+    vi.advanceTimersByTime(5500);
+
+    expect(term.sentText).toEqual(["claude"]);
   });
 
   it("does not send twice if the event fires again after the timeout already sent", () => {
-    vi.useFakeTimers();
-    try {
-      const term = makeTerminal();
-      runInTerminal(term as unknown as vscode.Terminal, "claude");
+    const term = makeTerminal();
+    runInTerminal(term as unknown as vscode.Terminal, "claude");
 
-      vi.advanceTimersByTime(2500);
-      expect(term.sentText).toEqual(["claude"]);
+    vi.advanceTimersByTime(5500);
+    expect(term.sentText).toEqual(["claude"]);
 
-      _fireShellIntegrationChange(term);
-      expect(term.sentText).toEqual(["claude"]);
-    } finally {
-      vi.useRealTimers();
-    }
+    _fireShellIntegrationChange(term);
+    vi.advanceTimersByTime(500);
+    expect(term.sentText).toEqual(["claude"]);
   });
 
-  it("stops listening once settled, so a later terminal reusing the same name is unaffected", () => {
-    // The subscription must be disposed on settle — otherwise a second,
+  it("stops listening once settled, so later events for the terminal are ignored", () => {
+    // Both subscriptions must be disposed on settle — otherwise a later,
     // unrelated runInTerminal call sharing a listener array would leak.
     const term = makeTerminal();
     runInTerminal(term as unknown as vscode.Terminal, "claude");
     _fireShellIntegrationChange(term);
+    vi.advanceTimersByTime(500);
     expect(term.sentText).toEqual(["claude"]);
 
-    // Firing again must not re-send — the listener was removed on settle.
     _fireShellIntegrationChange(term);
+    _fireShellExecutionStart(term);
+    _fireShellExecutionEnd(term);
+    vi.advanceTimersByTime(10_000);
     expect(term.sentText).toEqual(["claude"]);
+  });
+
+  it("sends right after integration on a host without shell execution events", () => {
+    const w = vscode.window as unknown as { onDidEndTerminalShellExecution?: unknown };
+    const original = w.onDidEndTerminalShellExecution;
+    w.onDidEndTerminalShellExecution = undefined;
+    try {
+      const term = makeTerminal();
+      runInTerminal(term as unknown as vscode.Terminal, "claude");
+      _fireShellIntegrationChange(term);
+      expect(term.sentText).toEqual(["claude"]);
+    } finally {
+      w.onDidEndTerminalShellExecution = original;
+    }
   });
 
   it("sends immediately on a host that predates onDidChangeTerminalShellIntegration", () => {
@@ -529,5 +795,87 @@ describe("createNativeTerminal", () => {
     setConfig({ location: "editor", editorPosition: "two" });
     const term = createNativeTerminal("waiting", "/native/claude", ["--resume", "id"], "/repo");
     expect((term as unknown as MockTerminal).createOptions?.location).toEqual({ viewColumn: vscode.ViewColumn.Two });
+  });
+});
+
+describe("runInTerminal — follow-up typed into the REPL", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    return () => vi.useRealTimers();
+  });
+
+  it("types the follow-up 1800 ms after the command itself goes out", () => {
+    const term = makeTerminal({ shellIntegration: {} });
+    runInTerminal(term as unknown as vscode.Terminal, "claude", "/login");
+    expect(term.sentText).toEqual(["claude"]);
+
+    vi.advanceTimersByTime(1799);
+    expect(term.sentText).toEqual(["claude"]);
+    vi.advanceTimersByTime(1);
+    expect(term.sentText).toEqual(["claude", "/login"]);
+  });
+
+  it("counts the delay from the send, not the call, when startup waits", () => {
+    // Slow shell + a venv activation: the follow-up must still land after
+    // `claude`, never in the shell ahead of it.
+    const term = makeTerminal();
+    runInTerminal(term as unknown as vscode.Terminal, "claude", "/hooks");
+    vi.advanceTimersByTime(4000);
+    _fireShellIntegrationChange(term);
+    _fireShellExecutionStart(term);
+    vi.advanceTimersByTime(1000);
+    expect(term.sentText).toEqual([]);
+
+    _fireShellExecutionEnd(term);
+    vi.advanceTimersByTime(500);
+    expect(term.sentText).toEqual(["claude"]);
+    vi.advanceTimersByTime(1800);
+    expect(term.sentText).toEqual(["claude", "/hooks"]);
+  });
+
+  it("types the follow-up after the integration timeout path too", () => {
+    const term = makeTerminal();
+    runInTerminal(term as unknown as vscode.Terminal, "claude", "/config");
+    vi.advanceTimersByTime(5500);
+    expect(term.sentText).toEqual(["claude"]);
+    vi.advanceTimersByTime(1800);
+    expect(term.sentText).toEqual(["claude", "/config"]);
+  });
+});
+
+describe("shellFamily", () => {
+  it.each([
+    ["/bin/zsh", "posix"],
+    ["/usr/bin/fish", "posix"],
+    ["C:\\Program Files\\Git\\bin\\bash.exe", "posix"],
+    ["C:\\Program Files\\PowerShell\\7\\pwsh.exe", "powershell"],
+    ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "powershell"],
+    ["/usr/local/bin/pwsh", "powershell"],
+    ["C:\\Windows\\System32\\cmd.exe", "cmd"],
+    ["", "posix"],
+  ])("%s → %s", (shell, family) => {
+    expect(shellFamily(shell)).toBe(family);
+  });
+});
+
+describe("chainCommands", () => {
+  it("joins with && on posix shells", () => {
+    withShell("/bin/zsh", () => {
+      expect(chainCommands("git checkout main", "claude")).toBe("git checkout main && claude");
+    });
+  });
+
+  it("joins with && on cmd", () => {
+    withShell("C:\\Windows\\System32\\cmd.exe", () => {
+      expect(chainCommands("git checkout main", "claude")).toBe("git checkout main && claude");
+    });
+  });
+
+  it("uses the $? form on PowerShell, since Windows PowerShell 5.1 has no &&", () => {
+    withShell("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", () => {
+      expect(chainCommands("git checkout main", "claude")).toBe(
+        "git checkout main; if ($?) { claude }",
+      );
+    });
   });
 });

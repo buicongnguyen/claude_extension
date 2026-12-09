@@ -5,7 +5,8 @@
  * and never agree with each other:
  *
  *   1. INSTALLS — `~/.claude/plugins/installed_plugins.json` plus the
- *      extracted content under `~/.claude/plugins/cache/`. Owned by
+ *      extracted content under `~/.claude/plugins/cache/`, and the plugins
+ *      synced from claude.ai under `~/.claude/plugins/synced/`. Owned by
  *      `src/core/plugins.ts`.
  *   2. ENABLEMENT — the `enabledPlugins` map inside the settings files,
  *      resolved across scopes.
@@ -33,6 +34,9 @@
  * `--settings` flag) has no file we can find and is deliberately absent.
  */
 export type PluginSettingsScope = "global" | "project" | "local" | "managed";
+
+/** Where `claude plugin install --scope` records an install. */
+export type PluginInstallScope = "user" | "project" | "local";
 
 /** One scope's opinion about one plugin. */
 export interface PluginScopeDecision {
@@ -76,10 +80,21 @@ export type MarketplaceTrust =
 
 /** One plugin, reconciled across installs, settings and the blocklist. */
 export interface PluginEntry {
-  /** `<name>@<marketplace>`, the key Claude Code uses everywhere. */
+  /**
+   * `<name>@<marketplace>`, the key Claude Code uses everywhere. A plugin
+   * synced from claude.ai carries Claude Code's sentinel `<name>@synced`.
+   */
   id: string;
   name: string;
+  /** Marketplace name, or "claude.ai" for a synced plugin. */
   marketplace: string;
+  /**
+   * Synced from the signed-in claude.ai account (`~/.claude/plugins/synced/`).
+   * Sync turns it on, and its files are replaced every sync round, so it is
+   * read-only here: managed on claude.ai, or switched off with
+   * `syncClaudeAiPlugins: false`.
+   */
+  synced: boolean;
   /** From `.claude-plugin/plugin.json`. Empty when the manifest is absent. */
   description: string;
   /** Version directory name from the install record. Empty when not installed. */
@@ -143,8 +158,32 @@ export interface PluginPolicyEntry {
   value: string[] | boolean;
   /** Claude Code reads this key from managed settings only. */
   managedOnly: boolean;
-  /** `managedOnly` and it was found somewhere else — Claude Code ignores it. */
+  /**
+   * Found in a file Claude Code does not read it from — managed-only keys
+   * outside managed settings, and the claude.ai sync opt-outs in project or
+   * local settings. Claude Code ignores it.
+   */
   ignored: boolean;
+}
+
+/**
+ * A plugin a registered marketplace offers, from that marketplace's catalog.
+ * Already-installed entries stay in the list, flagged, so the catalog reads
+ * as the whole marketplace rather than a list with gaps.
+ */
+export interface AvailablePlugin {
+  /** `<name>@<marketplace>` — safe to pass to `claude plugin install` unquoted. */
+  id: string;
+  name: string;
+  marketplace: string;
+  description: string;
+  /** The catalog's category ("development", "database", …), or "". */
+  category: string;
+  /** The author's name, or "". */
+  author: string;
+  /** An https setup page, or "". */
+  homepage: string;
+  installed: boolean;
 }
 
 /** The whole payload the host sends to the Plugins tab. */
@@ -152,60 +191,8 @@ export interface PluginsData {
   plugins: PluginEntry[];
   marketplaces: MarketplaceEntry[];
   policy: PluginPolicyEntry[];
+  /** Everything the registered marketplaces offer, installable or installed. */
+  available: AvailablePlugin[];
   /** Non-fatal problems: an unreadable settings file, an ignored alias key. */
   errors: string[];
-}
-
-// ── postMessage contract ───────────────────────────────────────────────────
-//
-// These variants are NOT yet in `src/shared/protocol/messages.ts`; adding
-// them there (and to schemas.ts) is the wiring step that lets the shared
-// valibot parser see them. Until then `messageHandlers.ts` validates inbound
-// messages with its own narrow guards and `webview/api.ts` posts unvalidated,
-// both marked at the point where the shared parser takes over.
-
-/** Ask the host for a fresh snapshot. */
-export interface GetPluginsMessage {
-  type: "getPlugins";
-}
-
-/** Reveal a plugin's install directory in the OS file manager. */
-export interface OpenPluginDirectoryMessage {
-  type: "openPluginDirectory";
-  id: string;
-}
-
-/** Open the settings file for a scope in an editor. */
-export interface OpenPluginSettingsMessage {
-  type: "openPluginSettings";
-  scope: PluginSettingsScope;
-}
-
-/** Copy a plugin id to the clipboard. */
-export interface CopyPluginIdMessage {
-  type: "copyPluginId";
-  id: string;
-}
-
-/** Write `enabledPlugins[id]` at an explicit scope. */
-export interface SetPluginEnabledMessage {
-  type: "setPluginEnabled";
-  id: string;
-  enabled: boolean;
-  scope: PluginSettingsScope;
-}
-
-/** Everything the Plugins tab can send to the host. */
-export type PluginsWebviewMessage =
-  | GetPluginsMessage
-  | OpenPluginDirectoryMessage
-  | OpenPluginSettingsMessage
-  | CopyPluginIdMessage
-  | SetPluginEnabledMessage;
-
-/** The single host → webview message. Its `type` carries the `plugins` prefix
- *  the shared message bus fans out on. */
-export interface PluginsDataMessage {
-  type: "pluginsData";
-  data: PluginsData;
 }

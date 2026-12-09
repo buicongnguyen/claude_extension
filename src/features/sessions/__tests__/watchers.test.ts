@@ -20,7 +20,6 @@ vi.mock("../parser", () => ({
   parseSessions: () => [],
   groupSessions: () => [],
   getStats: () => ({ totalSessions: 0, totalProjects: 0, thisWeek: 0, totalMessages: 0 }),
-  getUniqueProjects: () => [],
   getLastParseWarning: () => null,
   // "missing" ids resolve to null (deleted/unreadable) so the no-mutation
   // early-return branch is exercised; everything else reparses cleanly.
@@ -35,7 +34,7 @@ vi.mock("../parser", () => ({
   applyLiveState: () => false,
 }));
 vi.mock("../state", () => ({
-  loadState: () => ({ pinned: [], deleted: [], renames: {} }),
+  loadState: () => ({ pinned: [], renames: {} }),
 }));
 vi.mock("../../../extension/workspace", () => ({
   getWorkspace: () => undefined,
@@ -54,13 +53,17 @@ vi.mock("../../account/projectStats", () => ({
 vi.mock("../../account/quota", () => ({
   readQuota: () => ({ ok: false }),
 }));
+let __syncOutcomes: Array<{ kind: string; retryInMs?: number }> = [];
+let __syncCalls = 0;
 vi.mock("../../account/profiles", () => ({
-  syncActiveProfile: vi.fn(() => null),
+  syncActiveProfile: () => {
+    __syncCalls++;
+    return __syncOutcomes.shift() ?? { kind: "none" };
+  },
 }));
 
-vi.mock("../../account/claudeJsonCache", () => ({ clearClaudeJsonCache: vi.fn() }));
-import { clearClaudeJsonCache } from "../../account/claudeJsonCache";
-import { syncActiveProfile } from "../../account/profiles";
+vi.mock("../../../core/claudeJsonCache", () => ({ clearClaudeJsonCache: vi.fn() }));
+import { clearClaudeJsonCache } from "../../../core/claudeJsonCache";
 import { createWatchers, type WatcherContext } from "../watchers";
 
 type Handler = (uri: vscode.Uri) => void;
@@ -102,7 +105,8 @@ function makeCtx(): WatcherContext {
 beforeEach(() => {
   vi.useFakeTimers();
   __parseAccountCalls = 0;
-  vi.mocked(syncActiveProfile).mockReset().mockReturnValue(null);
+  __syncCalls = 0;
+  __syncOutcomes = [];
   captured = [];
   posted = [];
   reloadedFeatures = [];
@@ -240,6 +244,35 @@ describe("createWatchers — config artifacts update live", () => {
     disposable.dispose();
   });
 
+  // A `claude plugin install` finishes by rewriting the install registry; the
+  // plugin's skills, commands, agents and servers arrive with it.
+  it("refreshes every tab a plugin install feeds when the install registry changes", () => {
+    const ctx = makeCtx();
+    const disposable = createWatchers(ctx);
+
+    const registry = captured.filter(
+      (c) => /plugins$/.test(c.base) && c.glob === "installed_plugins.json",
+    );
+    for (const w of registry) for (const h of w.handlers) h({ fsPath: "x" } as vscode.Uri);
+    vi.advanceTimersByTime(250);
+
+    expect([...reloadedFeatures].sort()).toEqual(["agents", "commands", "mcp", "plugins", "skills"]);
+    disposable.dispose();
+  });
+
+  it("refreshes the Plugins tab when a marketplace refreshes", () => {
+    const ctx = makeCtx();
+    const disposable = createWatchers(ctx);
+
+    const w = captured.find((c) => /plugins$/.test(c.base) && c.glob === "known_marketplaces.json");
+    if (!w) throw new Error("marketplace registry watcher not registered");
+    for (const h of w.handlers) h({ fsPath: "x" } as vscode.Uri);
+    vi.advanceTimersByTime(250);
+
+    expect(reloadedFeatures).toEqual(["plugins"]);
+    disposable.dispose();
+  });
+
   it("coalesces a burst of edits into a single reparse", async () => {
     const ctx = makeCtx();
     const disposable = createWatchers(ctx);
@@ -269,7 +302,6 @@ describe("createWatchers — config artifacts update live", () => {
   });
 });
 
-
 describe("account-focused watcher fleet", () => {
   it("keeps account/quota watching while registering no transcript or PID watchers", () => {
     setAccountFocusedMode(true);
@@ -295,30 +327,60 @@ describe("background login snapshot retries", () => {
     const d = createWatchers(makeCtx());
     fire("stats-cache.json"); fire("settings.json");
     await vi.advanceTimersByTimeAsync(10_000);
-    expect(syncActiveProfile).not.toHaveBeenCalled();
+    expect(__syncCalls).toBe(0);
     d.dispose();
   });
-  it("retries after a busy credential store and stops when saved", async () => {
-    vi.mocked(syncActiveProfile).mockReturnValueOnce(null).mockReturnValue("account-1");
+  it("retries a deferred sync and stops once it is synced", async () => {
+    __syncOutcomes = [{ kind: "deferred", retryInMs: 1_000 }, { kind: "synced", slug: "account-1" } as never];
     const d = createWatchers(makeCtx()); fire(".credentials.json");
     await vi.advanceTimersByTimeAsync(10_000);
-    expect(syncActiveProfile).toHaveBeenCalledTimes(2);
+    expect(__syncCalls).toBe(2);
     d.dispose();
   });
-  it("limits retries for an ambiguous or unavailable login", async () => {
+  it("calls the sync once when no saved slot matches the login", async () => {
     const d = createWatchers(makeCtx()); fire(".credentials.json");
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(syncActiveProfile).toHaveBeenCalledTimes(3);
+    expect(__syncCalls).toBe(1);
+    d.dispose();
+  });
+  it("coalesces a burst of login-file events into one sync", async () => {
+    const d = createWatchers(makeCtx());
+    fire(".credentials.json"); await vi.advanceTimersByTimeAsync(150);
+    fire(".credentials.json"); await vi.advanceTimersByTimeAsync(150);
+    expect(__syncCalls).toBe(0);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(__syncCalls).toBe(1);
+    d.dispose();
+  });
+  it("still saves when a refresh lock is held longer than a few seconds", async () => {
+    // The sync takes none of Claude's locks; while a refresh is in flight it
+    // answers "deferred" (for over 3 s here) and the watcher keeps looking
+    // until the slot is synced.
+    __syncOutcomes = [
+      { kind: "deferred", retryInMs: 1_500 },
+      { kind: "deferred", retryInMs: 1_500 },
+      { kind: "deferred", retryInMs: 1_500 },
+      { kind: "synced", slug: "account-1" } as never,
+    ];
+    const d = createWatchers(makeCtx()); fire(".credentials.json");
+    await vi.advanceTimersByTimeAsync(200 + 3 * 1_500 - 1);
+    expect(__syncCalls).toBe(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(__syncCalls).toBe(4);
+    expect(__syncOutcomes).toEqual([]); // the synced answer was consumed
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(__syncCalls).toBe(4);
     d.dispose();
   });
   it.each([false, true])("cancels pending retries on disposal (account mode %s)", async mode => {
     setAccountFocusedMode(mode);
+    __syncOutcomes = [{ kind: "deferred", retryInMs: 5_000 }];
     const d = createWatchers(makeCtx());
     try {
       fire(".credentials.json"); await vi.advanceTimersByTimeAsync(200);
-      expect(syncActiveProfile).toHaveBeenCalledTimes(1);
+      expect(__syncCalls).toBe(1);
       d.dispose(); await vi.advanceTimersByTimeAsync(60_000);
-      expect(syncActiveProfile).toHaveBeenCalledTimes(1);
+      expect(__syncCalls).toBe(1);
     } finally { d.dispose(); setAccountFocusedMode(false); }
   });
 });
@@ -332,4 +394,112 @@ it("invalidates cached identity on config events before the next account parse",
   await vi.advanceTimersByTimeAsync(200);
   expect(__parseAccountCalls).toBeGreaterThan(0);
   d.dispose();
+});
+
+describe("createWatchers — account watcher keeps the active profile in sync", () => {
+  function claudeJsonWatcher(): Captured {
+    const w = captured.find((c) => c.glob === ".claude.json");
+    if (!w) throw new Error(".claude.json watcher not registered");
+    return w;
+  }
+  const fire = (w: Captured): void => {
+    for (const h of w.handlers) h({ fsPath: path.join(w.base, w.glob) } as vscode.Uri);
+  };
+
+  it("looks again after the settle window when a sync is deferred", () => {
+    // A plain token refresh fires nothing further, so the watcher itself
+    // must come back once the tokens' owner can be trusted.
+    __syncOutcomes = [{ kind: "deferred", retryInMs: 5_000 }];
+    const disposable = createWatchers(makeCtx());
+    fire(claudeJsonWatcher());
+    vi.advanceTimersByTime(200);
+    expect(__syncCalls).toBe(1);
+
+    vi.advanceTimersByTime(5_000 + 200);
+    expect(__syncCalls).toBe(2);
+    // The second answer was not deferred: no third look.
+    vi.advanceTimersByTime(60_000);
+    expect(__syncCalls).toBe(2);
+    disposable.dispose();
+  });
+
+  it("drops a pending retry on dispose", () => {
+    __syncOutcomes = [{ kind: "deferred", retryInMs: 5_000 }];
+    const disposable = createWatchers(makeCtx());
+    fire(claudeJsonWatcher());
+    vi.advanceTimersByTime(200);
+    disposable.dispose();
+    vi.advanceTimersByTime(60_000);
+    expect(__syncCalls).toBe(1);
+  });
+});
+
+/**
+ * The account watchers follow Claude Code's paths rather than ~/.claude:
+ * with CLAUDE_CONFIG_DIR set, the main config file is `<dir>/.claude.json`
+ * and the credentials live in `<dir>`, so watching ~ would never refresh.
+ */
+describe("createWatchers — account files follow the config dir", () => {
+  const accountGlobs = (list: Captured[]): Array<[string, string]> =>
+    list
+      .filter((c) =>
+        [".claude.json", "{settings.json,stats-cache.json}", ".credentials.json"].includes(c.glob),
+      )
+      .map((c) => [c.base, c.glob]);
+
+  it("watches ~/.claude.json and ~/.claude by default", async () => {
+    const os = await import("os");
+    const fs = await import("fs");
+    const home = fs.realpathSync(os.homedir());
+    const claudeDir = (() => {
+      try {
+        return fs.realpathSync(path.join(os.homedir(), ".claude"));
+      } catch {
+        return path.join(os.homedir(), ".claude");
+      }
+    })();
+    createWatchers(makeCtx()).dispose();
+    expect(accountGlobs(captured)).toEqual([
+      [home, ".claude.json"],
+      [claudeDir, "{settings.json,stats-cache.json}"],
+      [claudeDir, ".credentials.json"],
+    ]);
+  });
+
+  it("watches <CLAUDE_CONFIG_DIR>/.claude.json and its settings and credentials", async () => {
+    const fs = await import("fs");
+    const os = await import("os");
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "csm-watch-")));
+    process.env.CLAUDE_CONFIG_DIR = dir;
+    try {
+      // Paths are fixed on load: take fresh modules, and spy on the fresh
+      // vscode mock they bind to.
+      vi.resetModules();
+      const freshVscode = await import("vscode");
+      const fresh: Captured[] = [];
+      vi.spyOn(freshVscode.workspace, "createFileSystemWatcher").mockImplementation(
+        (pattern: unknown) => {
+          const pat = pattern as { base?: { fsPath?: string }; pattern?: string };
+          fresh.push({ base: pat.base?.fsPath ?? "", glob: pat.pattern ?? "", handlers: [] });
+          const add = () => ({ dispose: () => {} });
+          return {
+            onDidChange: add,
+            onDidCreate: add,
+            onDidDelete: add,
+            dispose: () => {},
+          } as unknown as vscode.FileSystemWatcher;
+        },
+      );
+      const { createWatchers: freshCreate } = await import("../watchers");
+      freshCreate(makeCtx()).dispose();
+      expect(accountGlobs(fresh)).toEqual([
+        [dir, ".claude.json"],
+        [dir, "{settings.json,stats-cache.json}"],
+        [dir, ".credentials.json"],
+      ]);
+    } finally {
+      delete process.env.CLAUDE_CONFIG_DIR;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

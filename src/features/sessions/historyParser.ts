@@ -17,6 +17,7 @@ import * as path from "path";
 import { HISTORY_FILE, PROJECTS_DIR } from "../../core/config";
 import { LRU } from "../../core/lru";
 import { openFileNoFollow } from "../../core/safeOpen";
+import { normPath } from "../../core/utils";
 import { createLineDecoder } from "../../core/lineDecoder";
 import { deslugifyProjectPath } from "./portable";
 import {
@@ -33,7 +34,8 @@ import {
   invalidatePendingCacheEntry,
   type LiveSessionInfo,
 } from "./liveSessions";
-import type { HistoryEntry, Session, SessionEntry } from "./types";
+import { isHumanPrompt } from "./turnOrigin";
+import type { CliNameSource, HistoryEntry, Session, SessionEntry } from "./types";
 
 /**
  * Upper bound on the orphan-reconstruction cache so it cannot grow
@@ -114,8 +116,8 @@ export function parseSessions(userRenames: Record<string, string> = {}): Session
   // Build session objects.
   //
   // `projectPathByKey` remembers the first-seen absolute path for each
-  // lowercased project name so Windows casing variants collapse into a
-  // single dropdown entry. History-derived sessions populate it here;
+  // projectKey (normalised full path) so casing variants of one path
+  // collapse into a single dropdown entry. History-derived sessions populate it here;
   // orphan discovery (below) both reads from and extends it.
   const sessions: Session[] = [];
   const projectPathByKey = new Map<string, string>();
@@ -172,7 +174,7 @@ export function parseSessions(userRenames: Record<string, string> = {}): Session
     // Pre-compute lowercased lookup keys so the webview filter does not
     // allocate strings on every keystroke. searchHaystack joins fields with
     // "\n" so that user input cannot accidentally match across boundaries.
-    const projectKey = data.project.toLowerCase();
+    const projectKey = normPath(data.projectPath);
     // Include every user prompt so a keyword the user typed matches instantly
     // client-side, without waiting on the async host transcript scan. Prompts
     // are already held in memory on the Session, so this adds no new reads.
@@ -206,6 +208,7 @@ export function parseSessions(userRenames: Record<string, string> = {}): Session
         ? refineStatus(sessionId, liveMap.get(sessionId)?.status)
         : undefined,
       liveUpdatedAt: liveMap.get(sessionId)?.updatedAt,
+      ...cliNameSourceField(userRenames[sessionId], fileCustomTitle, fileRename, fileAiTitle),
     });
   }
 
@@ -307,6 +310,21 @@ function readOrphanSessionData(filePath: string): OrphanData | null {
   }
 }
 
+/** Cap on the stored first-prompt text, so one huge record cannot bloat the list. */
+const MAX_PROMPT_CHARS = 32 * 1024;
+
+/** The prose of a user record (string body, or text blocks joined), capped. */
+function userText(entry: SessionEntry): string {
+  const content = entry.message?.content;
+  if (typeof content === "string") return content.slice(0, MAX_PROMPT_CHARS);
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((b) => (typeof b.text === "string" ? b.text : ""))
+    .filter(Boolean)
+    .join(" ")
+    .slice(0, MAX_PROMPT_CHARS);
+}
+
 function readOrphanSessionDataUncached(filePath: string): OrphanData | null {
   // Symlink-safe: a planted link under ~/.claude/projects/ must not
   // make us read (and display) a file outside the transcript tree.
@@ -317,6 +335,7 @@ function readOrphanSessionDataUncached(filePath: string): OrphanData | null {
 
   let cwd = "";
   let firstPrompt = "";
+  let firstInjectedText = "";
   let messageCount = 0;
   let firstTimestamp = 0;
   let lastTimestamp = 0;
@@ -396,20 +415,19 @@ function readOrphanSessionDataUncached(filePath: string): OrphanData | null {
           customTitle = (e.customTitle as string).trim();
         }
         captureRename(line, entry.message);
-        if (entry.message?.role === "user" && !entry.isSidechain) {
+        // Only the person's own prompts count and title the session, the
+        // same unit history.jsonl gives history-backed sessions. Tool
+        // results and injected records (task notifications, peer messages,
+        // meta context) share `role: "user"` but are not prompts.
+        if (isHumanPrompt(entry)) {
           messageCount++;
-          if (!firstPrompt) {
-            const content = entry.message.content;
-            if (typeof content === "string") {
-              firstPrompt = content.slice(0, 32 * 1024);
-            } else if (Array.isArray(content)) {
-              const text = content
-                .map((b) => (typeof b.text === "string" ? b.text : ""))
-                .filter(Boolean)
-                .join(" ");
-              if (text) firstPrompt = text.slice(0, 32 * 1024);
-            }
-          }
+          if (!firstPrompt) firstPrompt = userText(entry);
+        } else if (
+          !firstInjectedText &&
+          entry.message?.role === "user" &&
+          !entry.isSidechain
+        ) {
+          firstInjectedText = userText(entry);
         }
       }
     }
@@ -431,11 +449,16 @@ function readOrphanSessionDataUncached(filePath: string): OrphanData | null {
     fs.closeSync(fd);
   }
 
-  // A file with no user messages isn't a real session — skip it so
-  // empty shells (queue-operation-only files) don't clutter the list.
-  if (!firstPrompt || messageCount === 0) {
+  // A session the person never typed into (one opened by a scheduled or
+  // dispatched task) is still real work; describe it by the first thing
+  // it was given rather than dropping it. A file with no user text at all
+  // is an empty shell (queue-operation-only) and stays out of the list —
+  // unless the decoder skipped oversized records, in which case the user
+  // text may simply have been too large to read.
+  let description = firstPrompt || firstInjectedText;
+  if (!description) {
     if (!decoder.skippedLines) return null;
-    firstPrompt = "Conversation preview unavailable (oversized record)";
+    description = "Conversation preview unavailable (oversized record)";
     if (!lastTimestamp) {
       try { lastTimestamp = fs.statSync(filePath).mtimeMs; } catch { /* file may have moved */ }
     }
@@ -443,7 +466,7 @@ function readOrphanSessionDataUncached(filePath: string): OrphanData | null {
 
   return {
     cwd,
-    firstPrompt,
+    firstPrompt: description,
     messageCount,
     firstTimestamp,
     lastTimestamp,
@@ -510,14 +533,13 @@ function discoverOrphanSessions(
       // cwd would have empty projectPath and Resume couldn't launch.
       const rawProjectPath = data.cwd || deslugifyProjectPath(slug) || slug;
       const project = extractProjectName(rawProjectPath);
-      const projectKey = project.toLowerCase();
+      const projectKey = normPath(rawProjectPath);
 
-      // Windows path-casing dedupe: if history already saw this
-      // project under a different casing (e.g. `C:\Users\foo` vs
-      // `c:\Users\foo`), reuse the established path so both casings
-      // collapse into one dropdown entry. Only applies when the
-      // project name lowercases identically — real distinct projects
-      // with different names aren't touched.
+      // Path-casing dedupe: if history already saw this path under a
+      // different casing (e.g. `C:\Users\foo` vs `c:\Users\foo`), reuse
+      // the established spelling so both collapse into one dropdown entry.
+      // Keyed on the whole path, so two repos that merely share a folder
+      // name stay distinct.
       const canonicalPath = projectPathByKey.get(projectKey) ?? rawProjectPath;
       if (!projectPathByKey.has(projectKey)) {
         projectPathByKey.set(projectKey, rawProjectPath);
@@ -565,11 +587,30 @@ function discoverOrphanSessions(
           ? refineStatus(sessionId, liveMap.get(sessionId)?.status)
           : undefined,
         liveUpdatedAt: liveMap.get(sessionId)?.updatedAt,
+        ...cliNameSourceField(userRenames[sessionId], data.customTitle, data.rename, data.aiTitle),
       });
     }
   }
 
   return out;
+}
+
+/**
+ * The `nameSource` of a resolved name: set only when the name resolution
+ * above landed on a title the CLI itself writes. Spread into the Session so
+ * other sources leave the field absent.
+ */
+export function cliNameSourceField(
+  userRename: string | undefined,
+  customTitle: string | undefined,
+  rename: string | undefined,
+  aiTitle: string | undefined,
+): { nameSource?: CliNameSource } {
+  if (userRename) return {};
+  if (customTitle) return { nameSource: "custom-title" };
+  if (rename) return {};
+  if (aiTitle) return { nameSource: "ai-title" };
+  return {};
 }
 
 /**

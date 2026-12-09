@@ -15,12 +15,9 @@ import { pingWebview } from "../diagnostics/healthCheck";
 import type { PanelSink } from "../../extension/panelSink";
 import { postAccountData } from "./accountPush";
 import * as path from "path";
-import * as os from "os";
-import * as fs from "fs";
 import {
   groupSessions,
   getStats,
-  getUniqueProjects,
   getSessionFile,
   readLiveSessions,
   applyLiveState,
@@ -34,7 +31,9 @@ import { postWorktrees } from "./worktreeEnrichment";
 import { clearWorktreeCache } from "../../extension/worktrees";
 import { slugifyProjectPath } from "./portable";
 import { PROJECTS_DIR } from "../../core/config";
+import { refreshOsPolicy } from "../../core/managedSettings";
 import { loadState } from "./state";
+import { loadRenames } from "./renames";
 import { getWorkspace } from "../../extension/workspace";
 import { getCurrentBranch } from "../../extension/git";
 import { isClaudeCodeExtensionInstalled } from "../../extension/claudeCodeExtension";
@@ -43,7 +42,13 @@ import { parseCommands } from "../commands/parser";
 import { parseHooks } from "../hooks/parser";
 import { parseMcpServers, readMcpAuthNeeds } from "../mcp/parser";
 import { parseAgents } from "../agents/parser";
+import { parsePluginsData } from "../plugins";
 import { parseAccountData } from "../account/parser";
+import {
+  findInterruptedSwitch,
+  restoreInterruptedSwitch,
+  discardInterruptedSwitch,
+} from "../account/profiles";
 import { clearModelCache, warmModelCache } from "../account/models";
 import { resetUsageAggregateCache, warmUsageAggregate } from "../account/projectStats";
 import { readQuota } from "../account/quota";
@@ -61,7 +66,21 @@ import type { Agent } from "../agents/types";
  * Config-driven features that are parsed from files on disk and can be
  * re-pushed individually by the file watchers, without a full reloadAll.
  */
-export type ConfigFeature = "skills" | "commands" | "hooks" | "mcp" | "agents";
+export type ConfigFeature = "skills" | "commands" | "hooks" | "mcp" | "agents" | "plugins";
+
+/**
+ * Every config feature an OS policy change can affect: the sync opt-outs
+ * decide which claude.ai skills and plugins load, and a plugin brings its
+ * commands, hooks, MCP servers and agents with it.
+ */
+const POLICY_AFFECTED_FEATURES: readonly ConfigFeature[] = [
+  "plugins",
+  "skills",
+  "commands",
+  "hooks",
+  "mcp",
+  "agents",
+];
 
 /**
  * State + small callbacks the orchestration actions need. The provider
@@ -88,7 +107,7 @@ export interface ProviderActionsContext {
   setMcpServers(servers: McpServer[]): void;
   setAgents(agents: Agent[]): void;
 
-  postWorkspacePath(): void;
+  postWorkspacePath(force?: boolean): void;
   refreshSettings(): void;
   buildSearchIndex(): void;
 
@@ -172,7 +191,7 @@ export function refreshLiveState(ctx: ProviderActionsContext): void {
         const missing = [...live.keys()].filter((id) => !known.has(id));
         let added = false;
         if (missing.length > 0) {
-          const byId = new Map((await parseSessionsAsync(loadState().renames)).map((s) => [s.id, s]));
+          const byId = new Map((await parseSessionsAsync(loadRenames())).map((s) => [s.id, s]));
           for (const id of missing) {
             const fresh = byId.get(id);
             if (fresh) {
@@ -191,11 +210,8 @@ export function refreshLiveState(ctx: ProviderActionsContext): void {
           stats: getStats(sessions),
         });
         postWorktrees(wv, sessions);
-        if (added) {
-          // A new session widens the project set and needs indexing for search.
-          wv.postMessage({ type: "projects", data: getUniqueProjects(sessions) });
-          ctx.buildSearchIndex();
-        }
+        // A new session needs indexing for search.
+        if (added) ctx.buildSearchIndex();
       } catch (err) {
         console.warn("[claude-manager] refreshLiveState failed:", err);
       }
@@ -297,9 +313,9 @@ export function refreshSettings(ctx: ProviderActionsContext): void {
  *
  * The immediate data push (before the html reset) keeps the live-webview
  * path instant and gives the webview its data even on hosts where the
- * post-reset handshake is delayed; the html reset then supersedes the
- * button's spinner with the fresh skeleton mount. `reloadComplete` is the
- * last wire event before the reset so the webview can settle its spinner.
+ * post-reset handshake is delayed; the html reset then supersedes it with
+ * the fresh skeleton mount. The caller shows progress for the duration
+ * (the Reload command wraps this in VS Code's view progress).
  */
 export async function reloadAll(ctx: ProviderActionsContext): Promise<void> {
   const wv = ctx.getWebview();
@@ -311,7 +327,6 @@ export async function reloadAll(ctx: ProviderActionsContext): Promise<void> {
     rememberActiveQuota(quota);
     wv.postMessage({ type: "quotaData", result: quota });
     ctx.refreshSettings();
-    wv.postMessage({ type: "reloadComplete" });
     return;
   }
 
@@ -330,6 +345,10 @@ export async function reloadAll(ctx: ProviderActionsContext): Promise<void> {
   // explicit "give me fresh data" gesture must force a cold re-scan.
   clearModelCache();
   resetUsageAggregateCache();
+  // Re-query the OS policy sources (macOS plist, Windows registry) in the
+  // background: Refresh is the moment to pick up a policy an admin pushed
+  // since, but reg.exe can take seconds, so the reload never waits on it.
+  syncOsPolicy(ctx);
 
   const workspace = getWorkspace();
   const ws = workspace || undefined;
@@ -357,7 +376,7 @@ export async function reloadAll(ctx: ProviderActionsContext): Promise<void> {
     }
   };
 
-  const renames = loadState().renames;
+  const renames = loadRenames();
   const [
     sessionsResult,
     accountResult,
@@ -388,7 +407,6 @@ export async function reloadAll(ctx: ProviderActionsContext): Promise<void> {
       stats: getStats(ctx.getSessions()),
     });
     postWorktrees(wv, ctx.getSessions());
-    wv.postMessage({ type: "projects", data: getUniqueProjects(ctx.getSessions()) });
     wv.postMessage({ type: "userState", ...loadState() });
     const warning = getLastParseWarning();
     if (warning) wv.postMessage({ type: "error", message: warning });
@@ -435,7 +453,6 @@ export async function reloadAll(ctx: ProviderActionsContext): Promise<void> {
   ctx.refreshSettings();
   ctx.postWorkspacePath();
   wv.postMessage({ type: "terminalSessions", ids: ctx.terminals.ids() });
-  wv.postMessage({ type: "reloadComplete" });
 
   // (c) WEBVIEW — re-mount the Preact app from a freshly generated
   // document. This discards in-memory webview state and replays the
@@ -451,6 +468,18 @@ export async function reloadAll(ctx: ProviderActionsContext): Promise<void> {
  * of a full reloadAll. The parsers are mtime-cached, so unchanged siblings
  * are not re-read — only the file that actually changed is re-parsed.
  */
+/**
+ * Query the OS policy sources in the background (at activation and on the
+ * global Reload) and, when the answer changed, re-push the tabs it affects.
+ * Until the query resolves, readers keep the last known value.
+ */
+export function syncOsPolicy(ctx: ProviderActionsContext): Promise<void> {
+  return refreshOsPolicy().then((changed) => {
+    if (!changed || ctx.isDisposed()) return;
+    for (const feature of POLICY_AFFECTED_FEATURES) reloadFeature(ctx, feature);
+  });
+}
+
 export function reloadFeature(ctx: ProviderActionsContext, feature: ConfigFeature): void {
   const wv = ctx.getWebview();
   if (!wv) return;
@@ -491,6 +520,10 @@ export function reloadFeature(ctx: ProviderActionsContext, feature: ConfigFeatur
         const { agents, errors } = parseAgents(ws);
         ctx.setAgents(agents);
         wv.postMessage({ type: "agents", data: agents, errors });
+        break;
+      }
+      case "plugins": {
+        wv.postMessage({ type: "pluginsData", data: parsePluginsData(ws) });
         break;
       }
     }
@@ -557,60 +590,56 @@ export function checkForIdentityChange(ctx: ProviderActionsContext, data: Accoun
     });
 }
 
+/** "3 minutes ago" / "2 hours ago" / "4 days ago" for the sweep prompt. */
+function formatBackupAge(writtenAt: number): string {
+  const mins = Math.max(1, Math.round((Date.now() - writtenAt) / 60_000));
+  if (mins < 60) return `${mins} minute${mins === 1 ? "" : "s"} ago`;
+  const hours = Math.round(mins / 60);
+  if (hours < 24) return `${hours} hour${hours === 1 ? "" : "s"} ago`;
+  const days = Math.round(hours / 24);
+  return `${days} day${days === 1 ? "" : "s"} ago`;
+}
+
 /**
- * Detect + recover from a profile switch that crashed between the
- * `.claude.json` rewrite and the credentials write. switchProfile copies
- * the live `.claude.json` to `~/.claude.json.bak` before the rename and
- * deletes the backup on success — so its presence on startup implies an
- * interrupted swap. Prompts: Restore previous / Discard backup / Later.
+ * Offer to recover from a profile switch that died between rewriting
+ * `~/.claude.json` and writing the credentials. Deciding whether a backup
+ * is a genuinely interrupted switch (and not another window's switch in
+ * flight, or someone else's file) belongs to `findInterruptedSwitch`; this
+ * only asks. Restore puts back the previous account's identity keys and
+ * nothing else — the tokens were never replaced, so that re-pairs them.
  */
 export async function sweepSwitchBackups(): Promise<void> {
-  const home = os.homedir();
-  const claudeDir = path.join(home, ".claude");
-  const claudeJsonBak = path.join(home, ".claude.json.bak");
-  const credsBak = path.join(claudeDir, ".credentials.json.bak");
-  const hasClaudeJsonBak = fs.existsSync(claudeJsonBak);
-  const hasCredsBak = fs.existsSync(credsBak);
-  if (!hasClaudeJsonBak && !hasCredsBak) return;
+  const pending = findInterruptedSwitch();
+  if (!pending) return;
 
+  const who = pending.email ? ` (${pending.email})` : "";
   const choice = await vscode.window.showWarningMessage(
-    "Found leftover backup from an interrupted profile switch.",
+    "Found a backup from an interrupted account switch.",
     {
       modal: true,
       detail:
-        "Claude Code Manager was interrupted while swapping accounts. The previous account's identity is still on disk as a .bak file. Restore it, discard it, or decide later.",
+        `An account switch was interrupted ${formatBackupAge(pending.writtenAt)}, so ~/.claude.json may name a different account than the one Claude Code is signed in with. ` +
+        `Restore previous puts back only the previous account's identity${who}; your projects, trust decisions and MCP settings stay as they are now. ` +
+        `Backup: ${pending.path}`,
     },
     "Restore previous",
     "Discard backup",
     "Later",
   );
 
-  const claudeJson = path.join(home, ".claude.json");
-  const credsFile = path.join(claudeDir, ".credentials.json");
-
   if (choice === "Restore previous") {
-    try {
-      if (hasClaudeJsonBak) fs.copyFileSync(claudeJsonBak, claudeJson);
-      if (hasCredsBak) fs.copyFileSync(credsBak, credsFile);
-      if (hasClaudeJsonBak) fs.rmSync(claudeJsonBak, { force: true });
-      if (hasCredsBak) fs.rmSync(credsBak, { force: true });
+    const result = restoreInterruptedSwitch(pending);
+    if (result.ok) {
       vscode.window.showInformationMessage(
-        "Previous Claude account restored. Reload the Claude Code Manager panel to refresh.",
+        result.data === "restored"
+          ? "Previous Claude account restored. Reload the Claude Code Manager panel to refresh."
+          : "Nothing to restore — the account state changed since the backup was found, so it was cleared.",
       );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      vscode.window.showErrorMessage(`Restore failed: ${msg}.`);
+    } else {
+      vscode.window.showErrorMessage(`Restore failed: ${result.detail ?? result.error}`);
     }
     return;
   }
-  if (choice === "Discard backup") {
-    try {
-      if (hasClaudeJsonBak) fs.rmSync(claudeJsonBak, { force: true });
-      if (hasCredsBak) fs.rmSync(credsBak, { force: true });
-    } catch {
-      // Best-effort cleanup; a persistent failure isn't worth surfacing.
-    }
-    return;
-  }
-  // choice === "Later" or modal dismissed — leave .bak files alone.
+  if (choice === "Discard backup") discardInterruptedSwitch(pending);
+  // "Later" or dismissed — leave the backup for the next window.
 }

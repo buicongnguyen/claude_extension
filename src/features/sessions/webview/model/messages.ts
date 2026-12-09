@@ -14,9 +14,7 @@ import { sendSearchFullText } from "../api";
 import { flattenGroups } from "../lib";
 import {
   FULLTEXT_MIN_CHARS,
-  type SessionsDelta,
   applyDefaultFilters,
-  applyDelta,
   currentBranchSignal,
   detailLoadingSignal,
   detailSignal,
@@ -28,7 +26,8 @@ import {
   selectedIdSignal,
   sessionsSignal,
   setArchived,
-  setDeleted,
+  setFolders,
+  setFolderNames,
   setFullTextHits,
   setOpenTerminals,
   setTempSessions,
@@ -67,14 +66,20 @@ export function handleMessage(msg: Message): void {
       break;
     }
     case "sessionDetail": {
-      detailSignal.value = msg.data as SessionDetail;
+      const detail = msg.data as SessionDetail;
+      // Host replies are broadcast to every sidebar panel and editor tab, so
+      // a tab showing one session sees the detail another view asked for.
+      // Keep only the session this view has open.
+      if (detail.id !== selectedIdSignal.value) break;
+      detailSignal.value = detail;
       detailLoadingSignal.value = false;
       break;
     }
     case "userState": {
       if (msg.pinned) setPinned(msg.pinned);
-      if (msg.deleted) setDeleted(msg.deleted);
       if (msg.archived) setArchived(msg.archived);
+      if (msg.folders) setFolders(msg.folders);
+      if (msg.folderNames) setFolderNames(msg.folderNames);
       break;
     }
     case "navigateList": {
@@ -143,22 +148,4 @@ export function handleMessage(msg: Message): void {
     default:
       break;
   }
-}
-
-/**
- * Apply a `sessions.delta` payload by mutating the list signal in place. The
- * shared protocol types the rows as `unknown[]`; we narrow to `Session[]` here
- * since the feature owns that type. Exported for unit tests.
- */
-export function handleDelta(payload: {
-  added?: unknown[];
-  updated?: unknown[];
-  removed?: string[];
-}): void {
-  const delta: SessionsDelta = {
-    added: payload.added as Session[] | undefined,
-    updated: payload.updated as Session[] | undefined,
-    removed: payload.removed,
-  };
-  sessionsSignal.value = applyDelta(sessionsSignal.value, delta);
 }

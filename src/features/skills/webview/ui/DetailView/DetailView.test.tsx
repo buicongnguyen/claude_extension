@@ -4,7 +4,8 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/preact";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setVscodeApi } from "../../../../../webview/shared/hooks";
 import { makeSkill } from "../../__tests__/fixtures";
-import { claudeCodeInstalled, selectedSkill } from "../../model";
+import { claudeCodeInstalled } from "../../../../../webview/shared/model";
+import { selectedSkill } from "../../model";
 import { DetailView, stripFrontmatter } from "./DetailView";
 
 afterEach(cleanup);
@@ -66,6 +67,13 @@ describe("DetailView", () => {
     render(h(DetailView, { skill: makeSkill({ scope: "plugin", pluginName: "acme" }) }));
     expect(screen.queryByText("Delete")).toBeNull();
     expect(screen.getByText(/Owned by plugin acme/)).toBeTruthy();
+  });
+
+  it("hides Delete and says edits are not saved for claude.ai skills", () => {
+    render(h(DetailView, { skill: makeSkill({ scope: "claude.ai", name: "docs" }) }));
+    expect(screen.queryByText("Delete")).toBeNull();
+    expect(screen.getByText(/Synced from your claude\.ai account/)).toBeTruthy();
+    expect(screen.getAllByText("claude.ai").length).toBeGreaterThan(0);
   });
 
   it("hides Open in Chat unless the Claude Code extension is installed", () => {

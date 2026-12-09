@@ -23,6 +23,19 @@ beforeEach(() => {
 });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
+describe("registry file watcher (S4)", () => {
+  it("watches the registry's folder by RelativePattern, not a workspace glob string", () => {
+    const create = vi.spyOn(vscode.workspace, "createFileSystemWatcher");
+    fsReadMock.mockReturnValue("[]");
+    const handle = startActiveSessionWatcher(createTerminalRegistry());
+    const pattern = create.mock.calls[0][0] as unknown as vscode.RelativePattern;
+    expect(pattern).toBeInstanceOf(vscode.RelativePattern);
+    expect((pattern.base as unknown as { fsPath: string }).fsPath).toBe("/fake");
+    expect(pattern.pattern).toBe("active-sessions.json");
+    handle.dispose();
+  });
+});
+
 describe("readActiveSessions", () => {
   it("ignores missing, malformed, or non-array registries", () => {
     fsReadMock.mockImplementationOnce(() => { throw new Error("ENOENT"); });

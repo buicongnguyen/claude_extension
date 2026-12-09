@@ -3,6 +3,7 @@ import * as vscode from "vscode";
 import {
   _fireWorkspaceFoldersChange,
   _resetListeners,
+  _webviewPanels,
 } from "../../../__mocks__/vscode";
 
 interface MutableWorkspace {
@@ -117,6 +118,18 @@ vi.mock("../../account/projectStats", async (importActual) => {
     },
   };
 });
+let __refreshOsPolicyCalls = 0;
+vi.mock("../../../core/managedSettings", async (importActual) => {
+  const actual = await importActual<typeof import("../../../core/managedSettings")>();
+  return {
+    ...actual,
+    // Counted, and never spawning plutil / reg.exe from a test.
+    refreshOsPolicy: () => {
+      __refreshOsPolicyCalls++;
+      return Promise.resolve(false);
+    },
+  };
+});
 vi.mock("../searchIndex", () => ({
   indexSession: () => {},
   pruneIndex: () => {},
@@ -145,6 +158,7 @@ beforeEach(() => {
   __mockedSearchContent = () => [];
   __clearIndexCalls = 0;
   __clearModelCalls = 0;
+  __refreshOsPolicyCalls = 0;
   __resetUsageCalls = 0;
   __htmlGen = 0;
 });
@@ -158,9 +172,6 @@ describe("ClaudeSessionViewProvider", () => {
       parseSessionDetail: () => null,
       groupSessions: () => [],
       getStats: () => ({ totalSessions: 0, totalProjects: 0, thisWeek: 0, totalMessages: 0 }),
-      getUniqueProjects: () => [],
-      searchSessions: () => [],
-      filterSessions: () => [],
       getLastParseWarning: () => null,
       readLiveSessions: () => new Map(),
       applyLiveState: () => false,
@@ -169,13 +180,11 @@ describe("ClaudeSessionViewProvider", () => {
       clearPendingCache: () => {},
     }));
     vi.doMock("../state", () => ({
-      loadState: () => ({ pinned: [], deleted: [], renames: {} }),
+      loadState: () => ({ pinned: [], renames: {} }),
       // Called once when the first panel resolves; a no-op here so the
       // provider tests never touch the real state file.
-      pinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      unpinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      deleteSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      renameSession: () => ({ pinned: [], deleted: [], renames: {} }),
+      pinSession: () => ({ pinned: [], renames: {} }),
+      unpinSession: () => ({ pinned: [], renames: {} }),
     }));
 
     const { ClaudeSessionViewProvider } = await import("../viewProvider");
@@ -206,9 +215,6 @@ describe("ClaudeSessionViewProvider", () => {
       parseSessionDetail: () => null,
       groupSessions: () => [],
       getStats: () => ({ totalSessions: 0, totalProjects: 0, thisWeek: 0, totalMessages: 0 }),
-      getUniqueProjects: () => [],
-      searchSessions: () => [],
-      filterSessions: () => [],
       getLastParseWarning: () => null,
       readLiveSessions: () => new Map(),
       applyLiveState: () => false,
@@ -217,13 +223,11 @@ describe("ClaudeSessionViewProvider", () => {
       clearPendingCache: () => {},
     }));
     vi.doMock("../state", () => ({
-      loadState: () => ({ pinned: [], deleted: [], renames: {} }),
+      loadState: () => ({ pinned: [], renames: {} }),
       // Called once when the first panel resolves; a no-op here so the
       // provider tests never touch the real state file.
-      pinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      unpinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      deleteSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      renameSession: () => ({ pinned: [], deleted: [], renames: {} }),
+      pinSession: () => ({ pinned: [], renames: {} }),
+      unpinSession: () => ({ pinned: [], renames: {} }),
     }));
 
     // Workspace is already open at resolve time (the common case).
@@ -252,7 +256,11 @@ describe("ClaudeSessionViewProvider", () => {
     ).toContain("/home/user/proj");
   });
 
-  it("refreshSettings posts the current settings message to the webview", async () => {
+  it("re-posts the workspace path when an editor tab reloads without being re-resolved", async () => {
+    // Regression: VS Code reloads a hidden editor tab's document when it is
+    // shown again, with no provider callback — the tab just sends `ready`.
+    // The explorer then never learned its project and "This Project" listed
+    // every project's sessions.
     vi.doMock("../parser", () => ({
       parseSessions: () => [],
       parseSessionDetail: () => null,
@@ -269,13 +277,114 @@ describe("ClaudeSessionViewProvider", () => {
       clearPendingCache: () => {},
     }));
     vi.doMock("../state", () => ({
-      loadState: () => ({ pinned: [], deleted: [], renames: {} }),
+      loadState: () => ({ pinned: [], renames: {}, archived: [], folders: {}, folderNames: [] }),
+    }));
+    ws.workspaceFolders = [{ uri: { fsPath: "/home/user/proj" }, name: "proj", index: 0 }];
+
+    const { ClaudeSessionViewProvider } = await import("../viewProvider");
+    const provider = new ClaudeSessionViewProvider({ fsPath: "/ext", path: "/ext" } as vscode.Uri);
+    provider.openExplorer();
+    const tab = _webviewPanels[0];
+    const workspacePosts = () =>
+      (tab.webview.posted as PostedMsg[]).filter((m) => m.type === "workspacePath").length;
+
+    tab._receive({ type: "ready" });
+    await vi.waitFor(() => expect(workspacePosts()).toBe(1));
+    // Hidden and shown again: same workspace, a document that knows nothing.
+    tab._receive({ type: "ready" });
+    await vi.waitFor(() => expect(workspacePosts()).toBe(2));
+  });
+
+  // A panel the command had to open drops the first post (its script is not
+  // loaded yet), so the request must survive until a ready can deliver it,
+  // and stop once the tour is dismissed.
+  it("delivers a Show Welcome Tour request now, again on ready, and not after dismissal", async () => {
+    vi.doMock("../parser", () => ({
+      parseSessions: () => [],
+      parseSessionDetail: () => null,
+      groupSessions: () => [],
+      getStats: () => ({ totalSessions: 0, totalProjects: 0, thisWeek: 0, totalMessages: 0 }),
+      getUniqueProjects: () => [],
+      searchSessions: () => [],
+      filterSessions: () => [],
+      getLastParseWarning: () => null,
+      readLiveSessions: () => new Map(),
+      applyLiveState: () => false,
+      clearMetaCaches: () => {},
+      clearOrphanCache: () => {},
+      clearPendingCache: () => {},
+    }));
+    vi.doMock("../state", () => ({
+      loadState: () => ({ pinned: [], renames: {} }),
+      pinSession: () => ({ pinned: [], renames: {} }),
+      unpinSession: () => ({ pinned: [], renames: {} }),
+    }));
+    const { ClaudeSessionViewProvider } = await import("../viewProvider");
+    const memento = { get: () => undefined, update: async () => {} } as unknown as vscode.Memento;
+    const provider = new ClaudeSessionViewProvider({ fsPath: "/ext" } as vscode.Uri, memento);
+    const view = makeFakeView();
+    provider.resolveWebviewView(view as unknown as vscode.WebviewView);
+    const tours = () => view.webview.posted.filter((m) => m.type === "showIntro").length;
+
+    provider.showWelcomeTour();
+    expect(tours()).toBe(1);
+
+    await view.webview._msgHandler!({ type: "ready" });
+    expect(tours()).toBe(2);
+
+    await view.webview._msgHandler!({ type: "markDemoSeen" });
+    await view.webview._msgHandler!({ type: "ready" });
+    expect(tours()).toBe(2);
+  });
+
+  it("does not show the tour on ready when nobody asked for it", async () => {
+    vi.doMock("../parser", () => ({
+      parseSessions: () => [],
+      parseSessionDetail: () => null,
+      groupSessions: () => [],
+      getStats: () => ({ totalSessions: 0, totalProjects: 0, thisWeek: 0, totalMessages: 0 }),
+      getUniqueProjects: () => [],
+      searchSessions: () => [],
+      filterSessions: () => [],
+      getLastParseWarning: () => null,
+      readLiveSessions: () => new Map(),
+      applyLiveState: () => false,
+      clearMetaCaches: () => {},
+      clearOrphanCache: () => {},
+      clearPendingCache: () => {},
+    }));
+    vi.doMock("../state", () => ({
+      loadState: () => ({ pinned: [], renames: {} }),
+      pinSession: () => ({ pinned: [], renames: {} }),
+      unpinSession: () => ({ pinned: [], renames: {} }),
+    }));
+    const { ClaudeSessionViewProvider } = await import("../viewProvider");
+    const provider = new ClaudeSessionViewProvider({ fsPath: "/ext" } as vscode.Uri);
+    const view = makeFakeView();
+    provider.resolveWebviewView(view as unknown as vscode.WebviewView);
+    await view.webview._msgHandler!({ type: "ready" });
+    expect(view.webview.posted.some((m) => m.type === "showIntro")).toBe(false);
+  });
+
+  it("refreshSettings posts the current settings message to the webview", async () => {
+    vi.doMock("../parser", () => ({
+      parseSessions: () => [],
+      parseSessionDetail: () => null,
+      groupSessions: () => [],
+      getStats: () => ({ totalSessions: 0, totalProjects: 0, thisWeek: 0, totalMessages: 0 }),
+      getLastParseWarning: () => null,
+      readLiveSessions: () => new Map(),
+      applyLiveState: () => false,
+      clearMetaCaches: () => {},
+      clearOrphanCache: () => {},
+      clearPendingCache: () => {},
+    }));
+    vi.doMock("../state", () => ({
+      loadState: () => ({ pinned: [], renames: {} }),
       // Called once when the first panel resolves; a no-op here so the
       // provider tests never touch the real state file.
-      pinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      unpinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      deleteSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      renameSession: () => ({ pinned: [], deleted: [], renames: {} }),
+      pinSession: () => ({ pinned: [], renames: {} }),
+      unpinSession: () => ({ pinned: [], renames: {} }),
     }));
 
     vi.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
@@ -360,9 +469,6 @@ describe("ClaudeSessionViewProvider", () => {
       parseSessionDetail: () => null,
       groupSessions: () => [],
       getStats: () => ({ totalSessions: 0, totalProjects: 0, thisWeek: 0, totalMessages: 0 }),
-      getUniqueProjects: () => [],
-      searchSessions: () => [],
-      filterSessions: () => [],
       getLastParseWarning: () => null,
       readLiveSessions: () => new Map(),
       applyLiveState: () => false,
@@ -371,13 +477,11 @@ describe("ClaudeSessionViewProvider", () => {
       clearPendingCache: () => {},
     }));
     vi.doMock("../state", () => ({
-      loadState: () => ({ pinned: [], deleted: [], renames: {} }),
+      loadState: () => ({ pinned: [], renames: {} }),
       // Called once when the first panel resolves; a no-op here so the
       // provider tests never touch the real state file.
-      pinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      unpinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      deleteSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      renameSession: () => ({ pinned: [], deleted: [], renames: {} }),
+      pinSession: () => ({ pinned: [], renames: {} }),
+      unpinSession: () => ({ pinned: [], renames: {} }),
     }));
     __mockedBranch = "feature/test";
 
@@ -403,9 +507,6 @@ describe("ClaudeSessionViewProvider", () => {
       parseSessionDetail: () => null,
       groupSessions: () => [],
       getStats: () => ({ totalSessions: 0, totalProjects: 0, thisWeek: 0, totalMessages: 0 }),
-      getUniqueProjects: () => [],
-      searchSessions: () => [],
-      filterSessions: () => [],
       getLastParseWarning: () => null,
       readLiveSessions: () => new Map(),
       applyLiveState: () => false,
@@ -414,13 +515,11 @@ describe("ClaudeSessionViewProvider", () => {
       clearPendingCache: () => {},
     }));
     vi.doMock("../state", () => ({
-      loadState: () => ({ pinned: [], deleted: [], renames: {} }),
+      loadState: () => ({ pinned: [], renames: {} }),
       // Called once when the first panel resolves; a no-op here so the
       // provider tests never touch the real state file.
-      pinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      unpinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      deleteSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      renameSession: () => ({ pinned: [], deleted: [], renames: {} }),
+      pinSession: () => ({ pinned: [], renames: {} }),
+      unpinSession: () => ({ pinned: [], renames: {} }),
     }));
     __mockedSearchContent = (q: string) => (q === "needle" ? ["sess-1", "sess-2"] : []);
 
@@ -453,15 +552,12 @@ describe("ClaudeSessionViewProvider", () => {
   // The reloadAll work itself is sub-second; the slack covers cold
   // import cost only. (30s not 15s: the transformed graph has grown, so
   // a fully-cold worker under full-suite parallelism needs the headroom.)
-  it("reloadAll re-posts data for every feature plus a reloadComplete marker", { timeout: 30000 }, async () => {
+  it("reloadAll re-posts data for every feature", { timeout: 30000 }, async () => {
     vi.doMock("../parser", () => ({
       parseSessions: () => [],
       parseSessionDetail: () => null,
       groupSessions: () => [],
       getStats: () => ({ totalSessions: 0, totalProjects: 0, thisWeek: 0, totalMessages: 0 }),
-      getUniqueProjects: () => [],
-      searchSessions: () => [],
-      filterSessions: () => [],
       getLastParseWarning: () => null,
       readLiveSessions: () => new Map(),
       applyLiveState: () => false,
@@ -470,13 +566,11 @@ describe("ClaudeSessionViewProvider", () => {
       clearPendingCache: () => {},
     }));
     vi.doMock("../state", () => ({
-      loadState: () => ({ pinned: [], deleted: [], renames: {} }),
+      loadState: () => ({ pinned: [], renames: {} }),
       // Called once when the first panel resolves; a no-op here so the
       // provider tests never touch the real state file.
-      pinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      unpinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      deleteSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      renameSession: () => ({ pinned: [], deleted: [], renames: {} }),
+      pinSession: () => ({ pinned: [], renames: {} }),
+      unpinSession: () => ({ pinned: [], renames: {} }),
     }));
     vi.doMock("../../skills/parser", () => ({ parseSkills: () => [{ id: "sk1" }] }));
     vi.doMock("../../commands/parser", () => ({ parseCommands: () => [{ name: "cmd1" }] }));
@@ -500,7 +594,7 @@ describe("ClaudeSessionViewProvider", () => {
       addPermissionEntry: () => true,
       removePermissionEntry: () => true,
       resolveSettingsPath: () => "",
-      restoreClaudeJsonFromBackup: () => true,
+      restoreClaudeJsonFromBackup: () => ({ status: "restored", backupPath: "/home/.claude.json.backup" }),
     }));
 
     const { ClaudeSessionViewProvider } = await import("../viewProvider");
@@ -524,9 +618,6 @@ describe("ClaudeSessionViewProvider", () => {
     // Quota rides its own message — Refresh must re-push it, since the
     // webview won't refetch quota for an unchanged identity on its own.
     expect(types).toContain("quotaData");
-    // The background worker can announce index readiness after the UI reload.
-    expect(types.indexOf("reloadComplete")).toBeGreaterThan(types.indexOf("accountData"));
-    expect(types.indexOf("reloadComplete")).toBeGreaterThan(types.indexOf("sessions"));
 
     // (a) DATA — the global reload clears the full-text search index and
     // the account caches (model scan + usage aggregate) so Refresh returns
@@ -534,10 +625,54 @@ describe("ClaudeSessionViewProvider", () => {
     expect(__clearIndexCalls).toBeGreaterThanOrEqual(1);
     expect(__clearModelCalls).toBeGreaterThanOrEqual(1);
     expect(__resetUsageCalls).toBeGreaterThanOrEqual(1);
+    // …and re-queries the OS policy sources so a newly pushed plist /
+    // registry policy is seen (in the background, never awaited).
+    expect(__refreshOsPolicyCalls).toBeGreaterThanOrEqual(2); // activation + Refresh
     // (c) WEBVIEW — the document was regenerated from the html builder, so
     // the post-reload html differs from the one set at resolve time.
     expect(view.webview.html).not.toBe(htmlAtResolve);
     expect(view.webview.html).toContain("data-gen");
+  });
+
+  it("re-posts the workspace path on ready after reloadAll re-mounts the webview", { timeout: 30000 }, async () => {
+    // Regression: reloadAll posts the path to the OLD document, then swaps the
+    // html. The re-mounted webview's `ready` used to hit the dedupe cache, so
+    // it never learned its project and "This Project" listed every project.
+    vi.doMock("../parser", () => ({
+      parseSessions: () => [],
+      parseSessionDetail: () => null,
+      groupSessions: () => [],
+      getStats: () => ({ totalSessions: 0, totalProjects: 0, thisWeek: 0, totalMessages: 0 }),
+      getLastParseWarning: () => null,
+      readLiveSessions: () => new Map(),
+      applyLiveState: () => false,
+      clearMetaCaches: () => {},
+      clearOrphanCache: () => {},
+      clearPendingCache: () => {},
+    }));
+    vi.doMock("../state", () => ({
+      loadState: () => ({ pinned: [], renames: {} }),
+      pinSession: () => ({ pinned: [], renames: {} }),
+      unpinSession: () => ({ pinned: [], renames: {} }),
+    }));
+    ws.workspaceFolders = [
+      { uri: { fsPath: "/home/user/proj" }, name: "proj", index: 0 },
+    ];
+
+    const { ClaudeSessionViewProvider } = await import("../viewProvider");
+    const provider = new ClaudeSessionViewProvider({ fsPath: "/ext" } as vscode.Uri);
+    const view = makeFakeView();
+    provider.resolveWebviewView(view as unknown as vscode.WebviewView);
+    await view.webview._msgHandler!({ type: "ready" });
+
+    await provider.reloadAll();
+    view.webview.posted.length = 0;
+    // The fresh document's handshake.
+    await view.webview._msgHandler!({ type: "ready" });
+
+    expect(
+      view.webview.posted.filter((m) => m.type === "workspacePath").map((m) => m.data),
+    ).toEqual(["/home/user/proj"]);
   });
 
   // Same cold dynamic-import slack as the sibling reload test above: the
@@ -550,9 +685,6 @@ describe("ClaudeSessionViewProvider", () => {
       parseSessionDetail: () => null,
       groupSessions: () => [],
       getStats: () => ({ totalSessions: 0, totalProjects: 0, thisWeek: 0, totalMessages: 0 }),
-      getUniqueProjects: () => [],
-      searchSessions: () => [],
-      filterSessions: () => [],
       getLastParseWarning: () => null,
       readLiveSessions: () => new Map(),
       applyLiveState: () => false,
@@ -561,13 +693,11 @@ describe("ClaudeSessionViewProvider", () => {
       clearPendingCache: () => {},
     }));
     vi.doMock("../state", () => ({
-      loadState: () => ({ pinned: [], deleted: [], renames: {} }),
+      loadState: () => ({ pinned: [], renames: {} }),
       // Called once when the first panel resolves; a no-op here so the
       // provider tests never touch the real state file.
-      pinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      unpinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      deleteSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      renameSession: () => ({ pinned: [], deleted: [], renames: {} }),
+      pinSession: () => ({ pinned: [], renames: {} }),
+      unpinSession: () => ({ pinned: [], renames: {} }),
     }));
     vi.doMock("../../skills/parser", () => ({ parseSkills: () => [] }));
     vi.doMock("../../commands/parser", () => ({ parseCommands: () => [] }));
@@ -587,7 +717,7 @@ describe("ClaudeSessionViewProvider", () => {
       addPermissionEntry: () => true,
       removePermissionEntry: () => true,
       resolveSettingsPath: () => "",
-      restoreClaudeJsonFromBackup: () => true,
+      restoreClaudeJsonFromBackup: () => ({ status: "restored", backupPath: "/home/.claude.json.backup" }),
     }));
 
     const { ClaudeSessionViewProvider } = await import("../viewProvider");
@@ -601,7 +731,7 @@ describe("ClaudeSessionViewProvider", () => {
     expect(handler).toBeDefined();
     await handler!({ type: "reloadAll" });
 
-    expect(view.webview.posted.some((m) => m.type === "reloadComplete")).toBe(true);
+    expect(view.webview.posted.some((m) => m.type === "sessions")).toBe(true);
   });
 
   it("registers a FileSystemWatcher targeting the sessions PID directory", async () => {
@@ -610,9 +740,6 @@ describe("ClaudeSessionViewProvider", () => {
       parseSessionDetail: () => null,
       groupSessions: () => [],
       getStats: () => ({ totalSessions: 0, totalProjects: 0, thisWeek: 0, totalMessages: 0 }),
-      getUniqueProjects: () => [],
-      searchSessions: () => [],
-      filterSessions: () => [],
       getLastParseWarning: () => null,
       readLiveSessions: () => new Map(),
       applyLiveState: () => false,
@@ -621,13 +748,11 @@ describe("ClaudeSessionViewProvider", () => {
       clearPendingCache: () => {},
     }));
     vi.doMock("../state", () => ({
-      loadState: () => ({ pinned: [], deleted: [], renames: {} }),
+      loadState: () => ({ pinned: [], renames: {} }),
       // Called once when the first panel resolves; a no-op here so the
       // provider tests never touch the real state file.
-      pinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      unpinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      deleteSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      renameSession: () => ({ pinned: [], deleted: [], renames: {} }),
+      pinSession: () => ({ pinned: [], renames: {} }),
+      unpinSession: () => ({ pinned: [], renames: {} }),
     }));
 
     interface CapturedPattern {
@@ -680,9 +805,6 @@ describe("ClaudeSessionViewProvider", () => {
       parseSessionDetail: () => null,
       groupSessions: () => [],
       getStats: () => ({ totalSessions: 0, totalProjects: 0, thisWeek: 0, totalMessages: 0 }),
-      getUniqueProjects: () => [],
-      searchSessions: () => [],
-      filterSessions: () => [],
       getLastParseWarning: () => null,
       readLiveSessions: () => new Map(),
       applyLiveState: () => false,
@@ -691,13 +813,11 @@ describe("ClaudeSessionViewProvider", () => {
       clearPendingCache: () => {},
     }));
     vi.doMock("../state", () => ({
-      loadState: () => ({ pinned: [], deleted: [], renames: {} }),
+      loadState: () => ({ pinned: [], renames: {} }),
       // Called once when the first panel resolves; a no-op here so the
       // provider tests never touch the real state file.
-      pinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      unpinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      deleteSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      renameSession: () => ({ pinned: [], deleted: [], renames: {} }),
+      pinSession: () => ({ pinned: [], renames: {} }),
+      unpinSession: () => ({ pinned: [], renames: {} }),
     }));
 
     const { ClaudeSessionViewProvider } = await import("../viewProvider");
@@ -735,9 +855,6 @@ describe("ClaudeSessionViewProvider", () => {
       parseSessionDetail: () => null,
       groupSessions: () => [],
       getStats: () => ({ totalSessions: 0, totalProjects: 0, thisWeek: 0, totalMessages: 0 }),
-      getUniqueProjects: () => [],
-      searchSessions: () => [],
-      filterSessions: () => [],
       getLastParseWarning: () => null,
       readLiveSessions: () => new Map(),
       applyLiveState: () => false,
@@ -746,13 +863,11 @@ describe("ClaudeSessionViewProvider", () => {
       clearPendingCache: () => {},
     }));
     vi.doMock("../state", () => ({
-      loadState: () => ({ pinned: [], deleted: [], renames: {} }),
+      loadState: () => ({ pinned: [], renames: {} }),
       // Called once when the first panel resolves; a no-op here so the
       // provider tests never touch the real state file.
-      pinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      unpinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      deleteSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      renameSession: () => ({ pinned: [], deleted: [], renames: {} }),
+      pinSession: () => ({ pinned: [], renames: {} }),
+      unpinSession: () => ({ pinned: [], renames: {} }),
     }));
     vi.doMock("../../commands/parser", () => ({
       parseCommands: () => [{ name: "review", scope: "global", path: "/x/review.md" }],
@@ -798,9 +913,6 @@ describe("ClaudeSessionViewProvider", () => {
       parseSessionDetail: () => null,
       groupSessions: () => [],
       getStats: () => ({ totalSessions: 0, totalProjects: 0, thisWeek: 0, totalMessages: 0 }),
-      getUniqueProjects: () => [],
-      searchSessions: () => [],
-      filterSessions: () => [],
       getLastParseWarning: () => null,
       readLiveSessions: () => new Map(),
       applyLiveState: () => false,
@@ -809,13 +921,11 @@ describe("ClaudeSessionViewProvider", () => {
       clearPendingCache: () => {},
     }));
     vi.doMock("../state", () => ({
-      loadState: () => ({ pinned: [], deleted: [], renames: {} }),
+      loadState: () => ({ pinned: [], renames: {} }),
       // Called once when the first panel resolves; a no-op here so the
       // provider tests never touch the real state file.
-      pinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      unpinSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      deleteSession: () => ({ pinned: [], deleted: [], renames: {} }),
-      renameSession: () => ({ pinned: [], deleted: [], renames: {} }),
+      pinSession: () => ({ pinned: [], renames: {} }),
+      unpinSession: () => ({ pinned: [], renames: {} }),
     }));
 
     const { ClaudeSessionViewProvider } = await import("../viewProvider");
@@ -925,6 +1035,65 @@ describe("ClaudeSessionViewProvider", () => {
       for (const v of views) {
         expect(v.webview.html).toContain("<html");
       }
+    });
+  });
+
+  describe("sessions in editor tabs", () => {
+    async function provider() {
+      const { ClaudeSessionViewProvider } = await import("../viewProvider");
+      return new ClaudeSessionViewProvider({ fsPath: "/ext", path: "/ext" } as vscode.Uri);
+    }
+
+    it("includes an open tab in the broadcast to the sidebar", async () => {
+      const p = await provider();
+      const view = makeFakeView();
+      p.resolveWebviewView(view as unknown as vscode.WebviewView);
+      p.openSessionPanel("s-1");
+      const tab = _webviewPanels[0];
+
+      await p.getWebview()?.postMessage({ type: "probe" });
+
+      expect(view.webview.posted.map((m) => m.type)).toContain("probe");
+      expect(tab.webview.posted).toContainEqual({ type: "probe" });
+    });
+
+    it("titles the tab from the cached session", async () => {
+      const p = await provider();
+      p.setSessions([
+        {
+          id: "s-1",
+          name: "",
+          prompts: ["fix token refresh"],
+          summary: "summary",
+        } as unknown as Parameters<typeof p.setSessions>[0][number],
+      ]);
+      p.openSessionPanel("s-1");
+      expect(_webviewPanels[0].title).toBe("fix token refresh");
+    });
+
+    it("stays live on its own once the sidebar closes, and disposes with the last tab", async () => {
+      const p = await provider();
+      const view = makeFakeView();
+      p.resolveWebviewView(view as unknown as vscode.WebviewView);
+      p.openSessionPanel("s-1");
+      const tab = _webviewPanels[0];
+
+      view._dispose();
+      expect(p.isDisposed()).toBe(false);
+      await p.getWebview()?.postMessage({ type: "probe" });
+      expect(tab.webview.posted).toContainEqual({ type: "probe" });
+
+      tab._dispose();
+      expect(p.isDisposed()).toBe(true);
+      expect(p.getWebview()).toBeUndefined();
+    });
+
+    it("routes a message from the tab through the shared dispatch", async () => {
+      const p = await provider();
+      p.openSessionPanel("s-1");
+      const spy = vi.spyOn(p, "dispatch").mockResolvedValue();
+      _webviewPanels[0]._receive({ type: "pinSession", sessionId: "s-1" });
+      expect(spy).toHaveBeenCalledWith({ type: "pinSession", sessionId: "s-1" });
     });
   });
 });

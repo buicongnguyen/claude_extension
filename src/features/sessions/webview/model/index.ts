@@ -4,4 +4,6 @@
  * host-message handlers.
  */
 export * from "./signals";
-export { handleDelta, handleMessage } from "./messages";
+export { handleMessage } from "./messages";
+export * from "./explorer";
+export { applySearchQuery } from "./search";

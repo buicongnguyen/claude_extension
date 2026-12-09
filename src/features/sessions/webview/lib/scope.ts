@@ -26,21 +26,23 @@ export type FilterDimension = "project" | "date" | "branch" | "worktree";
 
 /** Every input the scope rules read. Passed explicitly — no signal access. */
 export interface FilterScope {
-  deleted: Set<string>;
   pinned: Set<string>;
+  /** Session id → folder. Filing, like pinning, keeps a session past the date window. */
+  folders: ReadonlyMap<string, string>;
   /**
    * Session IDs the user archived. Excluded from the list unless
    * {@link FilterScope.showArchived} is on — archiving means "out of my
-   * way", not "gone", so the rows stay reachable behind a toggle where
-   * deleted ones do not.
+   * way", not "gone", so the rows stay reachable behind a toggle.
    */
   archived: Set<string>;
   /** When true the archived rows are shown instead of hidden. */
   showArchived: boolean;
-  /** "current" | "all" | a repoRoot | a project name. */
+  /** "current" | "all" | a repoRoot | a projectKey. */
   project: string;
-  /** Lowercased folder name of the open workspace, "" when unresolved. */
+  /** projectKey of the open workspace, "" when unresolved or none open. */
   currentProject: string;
+  /** True once the host has reported the workspace, even as "no folder". */
+  workspaceResolved: boolean;
   /** "recent" | "week" | "month" | "all" (anything else = no cutoff). */
   date: string;
   /** "all" or an exact branch label, with "(no branch)" for unset. */
@@ -56,12 +58,13 @@ export interface FilterScope {
 
 /** True when the session belongs to the scope's project selection. */
 export function matchesProject(s: Session, scope: FilterScope): boolean {
-  const { project, worktrees, repoRoot, currentProject } = scope;
+  const { project, worktrees, repoRoot, currentProject, workspaceResolved } = scope;
   if (project === "all") return true;
   if (project === "current") {
-    // Unknown scope (workspace not resolved yet) shows everything rather than
-    // an empty list that reads as "no sessions".
-    if (!repoRoot && !currentProject) return true;
+    // Not told the workspace yet: show everything rather than an empty list
+    // that reads as "no sessions". Told there is no folder: nothing is this
+    // project, so another project's sessions must not leak in.
+    if (!repoRoot && !currentProject) return !workspaceResolved;
     // A session with no worktree ref still belongs to the project when its
     // folder matches. Comparing only the ref dropped sessions whose directory
     // git could not resolve, and every session in the window between the list
@@ -70,20 +73,28 @@ export function matchesProject(s: Session, scope: FilterScope): boolean {
     return Boolean(currentProject) && s.projectKey === currentProject;
   }
   // A concrete selection is a repoRoot (the dropdown collapses each repo's
-  // worktrees under one option) or a plain project name. Accept either, so a
-  // selection persisted before worktree refs resolved still matches.
+  // worktrees under one option) or a projectKey. Accept either, so a
+  // selection persisted before worktree refs resolved still matches. A
+  // selection persisted as a bare folder name (before projects were keyed by
+  // path) matches nothing and is reset by pruneUnmatchedFilters.
   const ref = worktrees[s.id];
   if (ref && ref.repoRoot === project) return true;
-  return s.project === project;
+  return s.projectKey === project;
 }
 
 /** True when the session falls inside the scope's date window. */
 export function matchesDate(s: Session, scope: FilterScope): boolean {
-  const { date, now, pinned } = scope;
+  const { date, now, pinned, folders } = scope;
   if (date !== "week" && date !== "month") return true;
   const cutoff = date === "week" ? now - 7 * 86400000 : now - 30 * 86400000;
-  // Pins bypass the cutoff so a deliberately kept session never ages out.
-  return s.endTime >= cutoff || pinned.has(s.id);
+  // Pinned and filed sessions bypass the cutoff: both were deliberately kept,
+  // and a folder that empties out as its sessions age reads as lost work.
+  return s.endTime >= cutoff || isKept(s.id, scope);
+}
+
+/** True when the user deliberately kept the session — pinned it or filed it. */
+export function isKept(id: string, scope: Pick<FilterScope, "pinned" | "folders">): boolean {
+  return scope.pinned.has(id) || scope.folders.has(id);
 }
 
 /** True when the session matches the scope's branch selection. */
@@ -103,14 +114,12 @@ export function matchesWorktree(s: Session, scope: FilterScope): boolean {
 
 /**
  * True when the session passes every dimension of the scope except `except`.
- * Deleted sessions never pass.
  */
 export function matchesScope(
   s: Session,
   scope: FilterScope,
   except?: FilterDimension,
 ): boolean {
-  if (scope.deleted.has(s.id)) return false;
   // Archived rows are hidden by default and shown EXCLUSIVELY when the
   // toggle is on: mixing them back into the ordinary list would make the
   // toggle read as "show more" rather than "show the archive".

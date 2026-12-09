@@ -6,10 +6,7 @@
 import { computed, signal } from "@preact/signals";
 import type { Skill } from "../../types";
 
-export type ScopeFilter = "all" | "project" | "global" | "plugin";
-
-/** Default marketplace URL, mirrored from the host's `claudeManager.marketplaceSkillsUrl` setting. */
-const DEFAULT_SKILLS_URL = "https://github.com/anthropics/claude-code/wiki/Skills";
+export type ScopeFilter = "all" | Skill["scope"];
 
 /**
  * Whether the first `skills` (or terminating `error`) message has arrived.
@@ -39,16 +36,6 @@ export const searchQuery = signal<string>("");
 /** Active scope filter. */
 export const scopeFilter = signal<ScopeFilter>("all");
 
-/**
- * Whether the official Claude Code extension is installed. Sourced from
- * the host `settings` message; gates the "Open in Chat" / launch-in-chat
- * affordances. Mirrors the old shared `extensionStatus` flag but kept in
- * the feature so the webview is self-contained.
- */
-export const claudeCodeInstalled = signal<boolean>(false);
-
-/** Marketplace URL for the "Browse community skills" button. */
-export const marketplaceSkillsUrl = signal<string>(DEFAULT_SKILLS_URL);
 
 /** Count of skills in a given scope. */
 export function countByScope(scope: Skill["scope"]): number {
@@ -64,12 +51,18 @@ function matchesQuery(skill: Skill, query: string): boolean {
   );
 }
 
-/** Scope display priority: project, then global, then plugin. */
-const SCOPE_ORDER: Record<Skill["scope"], number> = { project: 0, global: 1, plugin: 2 };
+/** Scope display priority: project, global, claude.ai, then plugin. */
+const SCOPE_ORDER: Record<Skill["scope"], number> = {
+  project: 0,
+  global: 1,
+  "claude.ai": 2,
+  plugin: 3,
+};
 
 /**
  * Skills filtered by the active scope + search query and sorted with
- * project skills first, then global, then plugin (grouped by plugin name).
+ * project skills first, then global, claude.ai, then plugin (grouped by
+ * plugin name).
  */
 export const filteredSkills = computed<Skill[]>(() => {
   const query = searchQuery.value;

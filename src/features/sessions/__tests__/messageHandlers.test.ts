@@ -20,6 +20,18 @@ const resumeSession = vi.fn<
   (id: string, fork: boolean, sessions: Session[], forceTerminal?: boolean) => Promise<void>
 >();
 
+const rename = vi.hoisted(() => ({
+  prompt: vi.fn(async (): Promise<string | null> => null),
+  target: vi.fn(async (): Promise<boolean | undefined> => true),
+  apply: vi.fn((_id: string, _name: string, _inClaudeCode: boolean): void => {}),
+  reparse: vi.fn((): Session | null => null),
+}));
+const del = vi.hoisted(() => ({
+  run: vi.fn(async (ids: readonly string[], _sessions: readonly Session[]) => [...ids]),
+}));
+vi.mock("../renames", () => ({ applyRename: rename.apply, loadRenames: () => ({}) }));
+vi.mock("../sessionRenamePolicy", () => ({ chooseRenameTarget: rename.target }));
+
 vi.mock("../commands", async () => {
   const actual = await vi.importActual<typeof import("../commands")>("../commands");
   return {
@@ -29,6 +41,21 @@ vi.mock("../commands", async () => {
     resumeAfterAccountSwitch: (id: string, sessions: Session[]) => freshResume(id, sessions),
     resumeSession: (id: string, fork: boolean, sessions: Session[], forceTerminal?: boolean) =>
       resumeSession(id, fork, sessions, forceTerminal),
+    promptRenameSession: rename.prompt,
+    deleteSessionsPermanently: del.run,
+  };
+});
+// Parsing runs in the session worker. Never spawn it here, and never read the
+// developer's real sessions (deleting re-parses the list).
+vi.mock("../sessionWorkerClient", async () => {
+  const actual =
+    await vi.importActual<typeof import("../sessionWorkerClient")>("../sessionWorkerClient");
+  return {
+    ...actual,
+    parseSessionsAsync: async () => [],
+    parseSessionDetailAsync: async () => null,
+    reparseSessionsBatchAsync: async (ids: string[]) =>
+      new Map(ids.map((id) => [id, rename.reparse()])),
   };
 });
 
@@ -45,6 +72,37 @@ vi.mock("../metaParser", async () => {
   return { ...actual, getSessionFile };
 });
 
+const folderState = vi.hoisted(() => ({
+  setSessionsFolder: vi.fn(),
+  createFolder: vi.fn(),
+  renameFolder: vi.fn(),
+  removeFolder: vi.fn(),
+  pickFolder: vi.fn(),
+  promptFolderName: vi.fn(),
+}));
+// Folder handlers write ~/.claude/.csm-state.json through state.ts; stub the
+// writers so these tests never touch the real file.
+vi.mock("../state", async () => {
+  const actual = await vi.importActual<typeof import("../state")>("../state");
+  return {
+    ...actual,
+    loadState: () => ({
+      pinned: [],
+      renames: {},
+      archived: [],
+      folders: {},
+      folderNames: [],
+    }),
+    setSessionsFolder: folderState.setSessionsFolder,
+    createFolder: folderState.createFolder,
+    renameFolder: folderState.renameFolder,
+    removeFolder: folderState.removeFolder,
+  };
+});
+vi.mock("../folderPrompts", () => ({
+  pickFolder: folderState.pickFolder,
+  promptFolderName: folderState.promptFolderName,
+}));
 import { dispatch } from "../messageHandlers";
 import type { CheckpointsHostContext } from "../../checkpoints/messageHandlers";
 
@@ -71,11 +129,13 @@ interface Harness {
   ctx: HostContext;
   viewed: string[];
   posted: unknown[];
+  tabRenames: Array<[string, string]>;
 }
 
 function harness(sessions: Session[], tracked: string[] = []): Harness {
   const viewed: string[] = [];
   const posted: unknown[] = [];
+  const tabRenames: Array<[string, string]> = [];
   const trackedSet = new Set(tracked);
   const ctx = {
     terminals: {
@@ -86,16 +146,21 @@ function harness(sessions: Session[], tracked: string[] = []): Harness {
         return trackedSet.has(id);
       },
       ids: () => [...trackedSet],
+      rename: async (id: string, name: string) => {
+        tabRenames.push([id, name]);
+        return trackedSet.has(id);
+      },
       dispose: () => {},
     },
     getWebview: () =>
       ({ postMessage: (m: unknown) => posted.push(m) }) as unknown as vscode.Webview,
     getSessions: () => sessions,
   } as unknown as HostContext;
-  return { ctx, viewed, posted };
+  return { ctx, viewed, posted, tabRenames };
 }
 
 beforeEach(() => {
+  waitAndContinue.mockReset();
   continueTask.mockReset();
   freshResume.mockReset();
   resumeSession.mockReset();
@@ -340,4 +405,264 @@ it("dispatches the dedicated auto-continue action without changing normal Resume
   expect(waitAndContinue).toHaveBeenCalledWith("chat-1", sessions);
   expect(resumeSession).not.toHaveBeenCalled();
   expect(continueTask).not.toHaveBeenCalled();
+});
+
+describe("dispatch — folders", () => {
+  const filed = { pinned: [], renames: {}, archived: [], folders: { a: "auth" } };
+
+  beforeEach(() => {
+    for (const fn of Object.values(folderState)) fn.mockReset();
+    folderState.setSessionsFolder.mockReturnValue(filed);
+    folderState.renameFolder.mockReturnValue(filed);
+    folderState.removeFolder.mockReturnValue(filed);
+  });
+
+  it("files the sessions into the picked folder and pushes the new state", async () => {
+    folderState.pickFolder.mockResolvedValue("auth");
+    const { ctx, posted } = harness([]);
+    await dispatch({ type: "moveToFolder", sessionIds: ["a", "b"] }, ctx);
+    expect(folderState.setSessionsFolder).toHaveBeenCalledWith(["a", "b"], "auth");
+    expect(posted).toContainEqual({ type: "userState", ...filed });
+  });
+
+  it("unfiles when the picker returns an empty name", async () => {
+    folderState.pickFolder.mockResolvedValue("");
+    const { ctx } = harness([]);
+    await dispatch({ type: "moveToFolder", sessionIds: ["a"] }, ctx);
+    expect(folderState.setSessionsFolder).toHaveBeenCalledWith(["a"], "");
+  });
+
+  it("changes nothing when the picker is dismissed", async () => {
+    folderState.pickFolder.mockResolvedValue(null);
+    const { ctx, posted } = harness([]);
+    await dispatch({ type: "moveToFolder", sessionIds: ["a"] }, ctx);
+    expect(folderState.setSessionsFolder).not.toHaveBeenCalled();
+    expect(posted.some((m) => (m as { type: string }).type === "userState")).toBe(false);
+  });
+
+  it("does not open the picker for an empty selection", async () => {
+    const { ctx } = harness([]);
+    await dispatch({ type: "moveToFolder", sessionIds: [] }, ctx);
+    expect(folderState.pickFolder).not.toHaveBeenCalled();
+  });
+
+  it("renames a folder with the name the user entered", async () => {
+    folderState.promptFolderName.mockResolvedValue("login");
+    const { ctx, posted } = harness([]);
+    await dispatch({ type: "renameFolder", folder: "auth" }, ctx);
+    expect(folderState.promptFolderName).toHaveBeenCalledWith("Rename folder", "auth");
+    expect(folderState.renameFolder).toHaveBeenCalledWith("auth", "login");
+    expect(posted).toContainEqual({ type: "userState", ...filed });
+  });
+
+  it("leaves a folder alone when the rename is dismissed", async () => {
+    folderState.promptFolderName.mockResolvedValue(null);
+    const { ctx } = harness([]);
+    await dispatch({ type: "renameFolder", folder: "auth" }, ctx);
+    expect(folderState.renameFolder).not.toHaveBeenCalled();
+  });
+
+  it("files dropped sessions with no prompt", async () => {
+    const { ctx, posted } = harness([]);
+    await dispatch({ type: "fileSessions", sessionIds: ["a"], folder: "auth" }, ctx);
+    expect(folderState.pickFolder).not.toHaveBeenCalled();
+    expect(folderState.setSessionsFolder).toHaveBeenCalledWith(["a"], "auth");
+    expect(posted).toContainEqual({ type: "userState", ...filed });
+  });
+
+  it("creates a folder from a prompt and files the given sessions into it", async () => {
+    folderState.promptFolderName.mockResolvedValue("release");
+    const { ctx, posted } = harness([]);
+    await dispatch({ type: "createFolder", sessionIds: ["a", "b"] }, ctx);
+    expect(folderState.createFolder).toHaveBeenCalledWith("release");
+    expect(folderState.setSessionsFolder).toHaveBeenCalledWith(["a", "b"], "release");
+    expect(posted).toContainEqual({ type: "userState", ...filed });
+  });
+
+  it("creates an empty folder when no sessions come with it", async () => {
+    folderState.promptFolderName.mockResolvedValue("later");
+    const { ctx, posted } = harness([]);
+    await dispatch({ type: "createFolder" }, ctx);
+    expect(folderState.createFolder).toHaveBeenCalledWith("later");
+    expect(folderState.setSessionsFolder).not.toHaveBeenCalled();
+    expect(posted.some((m) => (m as { type: string }).type === "userState")).toBe(true);
+  });
+
+  it("creates nothing when the name prompt is dismissed", async () => {
+    folderState.promptFolderName.mockResolvedValue(null);
+    const { ctx } = harness([]);
+    await dispatch({ type: "createFolder" }, ctx);
+    expect(folderState.createFolder).not.toHaveBeenCalled();
+  });
+
+  it("removes a folder and pushes the new state", async () => {
+    const { ctx, posted } = harness([]);
+    await dispatch({ type: "removeFolder", folder: "auth" }, ctx);
+    expect(folderState.removeFolder).toHaveBeenCalledWith("auth");
+    expect(posted).toContainEqual({ type: "userState", ...filed });
+  });
+});
+
+describe("dispatch — openSessionPanel", () => {
+  it("asks the provider to open the session in an editor tab", async () => {
+    const { ctx } = harness([]);
+    const openSessionPanel = vi.fn();
+    (ctx as unknown as { openSessionPanel: typeof openSessionPanel }).openSessionPanel =
+      openSessionPanel;
+    await dispatch({ type: "openSessionPanel", sessionId: "s-1" }, ctx);
+    expect(openSessionPanel).toHaveBeenCalledWith("s-1");
+  });
+});
+
+describe("dispatch — openExplorer", () => {
+  it("asks the provider to open the explorer tab", async () => {
+    const { ctx } = harness([]);
+    const openExplorer = vi.fn();
+    (ctx as unknown as { openExplorer: typeof openExplorer }).openExplorer = openExplorer;
+    await dispatch({ type: "openExplorer" }, ctx);
+    expect(openExplorer).toHaveBeenCalledOnce();
+  });
+});
+
+describe("dispatch — renameSession", () => {
+  beforeEach(() => {
+    rename.apply.mockReset();
+    rename.target.mockReset();
+    rename.target.mockResolvedValue(true);
+  });
+
+  it("renames in Claude Code or the sidebar, as the user chose", async () => {
+    rename.prompt.mockResolvedValueOnce("Parser rewrite");
+    rename.target.mockResolvedValueOnce(false);
+    const { ctx } = harness([session({ id: "a" })]);
+
+    await dispatch({ type: "renameSession", sessionId: "a" }, ctx);
+
+    expect(rename.apply).toHaveBeenCalledWith("a", "Parser rewrite", false);
+  });
+
+  it("cancels the rename when the user dismisses the choice", async () => {
+    rename.prompt.mockResolvedValueOnce("Parser rewrite");
+    rename.target.mockResolvedValueOnce(undefined);
+    const target = session({ id: "a", name: "old" });
+    const { ctx, tabRenames } = harness([target], ["a"]);
+
+    await dispatch({ type: "renameSession", sessionId: "a" }, ctx);
+
+    expect(rename.apply).not.toHaveBeenCalled();
+    expect(target.name).toBe("old");
+    expect(tabRenames).toEqual([]);
+  });
+
+  it("says why, and changes nothing, when the rename cannot be saved", async () => {
+    rename.prompt.mockResolvedValueOnce("Parser rewrite");
+    rename.apply.mockImplementationOnce(() => {
+      throw new Error("disk full");
+    });
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const target = session({ id: "a", name: "old" });
+    const { ctx, tabRenames } = harness([target], ["a"]);
+
+    await dispatch({ type: "renameSession", sessionId: "a" }, ctx);
+
+    expect(error).toHaveBeenCalledWith("Couldn't rename the session: disk full");
+    expect(target.name).toBe("old");
+    expect(tabRenames).toEqual([]);
+  });
+
+  it("renames the session's open terminal tab to the new name", async () => {
+    rename.prompt.mockResolvedValueOnce("  Parser rewrite  ");
+    const target = session({ id: "a", name: "old", nameSource: "ai-title" });
+    const { ctx, tabRenames } = harness([target], ["a"]);
+
+    await dispatch({ type: "renameSession", sessionId: "a" }, ctx);
+
+    expect(target.name).toBe("Parser rewrite");
+    // An extension rename is not one of the CLI's titles.
+    expect(target.nameSource).toBeUndefined();
+    expect(tabRenames).toEqual([["a", "Parser rewrite"]]);
+  });
+
+  it("falls back to the CLI's title when the rename is cleared", async () => {
+    rename.prompt.mockResolvedValueOnce("");
+    rename.reparse.mockReturnValueOnce(
+      session({ id: "a", name: "Generated title", nameSource: "ai-title" }),
+    );
+    const target = session({ id: "a", name: "My name" });
+    const { ctx, tabRenames } = harness([target], ["a"]);
+
+    await dispatch({ type: "renameSession", sessionId: "a" }, ctx);
+
+    expect(target.name).toBe("Generated title");
+    expect(target.nameSource).toBe("ai-title");
+    expect(tabRenames).toEqual([["a", "Generated title"]]);
+  });
+
+  it("leaves everything alone when the prompt is dismissed", async () => {
+    rename.prompt.mockResolvedValueOnce(null);
+    const target = session({ id: "a", name: "old" });
+    const { ctx, tabRenames } = harness([target], ["a"]);
+
+    await dispatch({ type: "renameSession", sessionId: "a" }, ctx);
+
+    expect(target.name).toBe("old");
+    expect(tabRenames).toEqual([]);
+  });
+});
+
+describe("dispatch — delete", () => {
+  beforeEach(() => {
+    del.run.mockClear();
+  });
+
+  /** Message types posted, without the dispatcher's closing `ack`. */
+  const typesOf = (posted: unknown[]): string[] =>
+    posted.map((m) => (m as { type: string }).type).filter((t) => t !== "ack");
+
+  it("deletes one session, re-pushes the list, and returns to it when asked", async () => {
+    const setSessions = vi.fn();
+    const { ctx, posted } = harness([session({ id: "a" })]);
+    Object.assign(ctx, {
+      setSessions,
+      postWorkspacePath: () => {},
+      buildSearchIndex: () => {},
+    });
+
+    await dispatch({ type: "confirmDelete", sessionId: "a", callback: "showList" }, ctx);
+
+    expect(del.run).toHaveBeenCalledWith(["a"], expect.any(Array));
+    expect(setSessions).toHaveBeenCalled();
+    const types = typesOf(posted);
+    expect(types).toContain("userState");
+    expect(types[types.length - 1]).toBe("navigateList");
+  });
+
+  it("does nothing more when nothing was deleted", async () => {
+    del.run.mockResolvedValueOnce([]);
+    const { ctx, posted } = harness([session({ id: "a" })]);
+
+    await dispatch({ type: "confirmDelete", sessionId: "a" }, ctx);
+
+    expect(typesOf(posted)).toEqual([]);
+  });
+
+  it("deletes a selection in one go", async () => {
+    const { ctx, posted } = harness([session({ id: "a" }), session({ id: "b" })]);
+    Object.assign(ctx, {
+      setSessions: () => {},
+      postWorkspacePath: () => {},
+      buildSearchIndex: () => {},
+    });
+
+    await dispatch({ type: "bulkDeleteSessions", ids: ["a", "b"] }, ctx);
+
+    expect(del.run).toHaveBeenCalledWith(["a", "b"], expect.any(Array));
+    expect(typesOf(posted)).toContain("navigateList");
+  });
+
+  it("ignores an empty selection", async () => {
+    const { ctx } = harness([]);
+    await dispatch({ type: "bulkDeleteSessions", ids: [] }, ctx);
+    expect(del.run).not.toHaveBeenCalled();
+  });
 });

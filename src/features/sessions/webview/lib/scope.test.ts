@@ -25,10 +25,11 @@ const NOW = 1_000_000_000_000;
 
 function scope(over: Partial<FilterScope> = {}): FilterScope {
   return {
-    deleted: new Set(),
     pinned: new Set(),
+    folders: new Map(),
     project: "all",
     currentProject: "",
+    workspaceResolved: false,
     date: "all",
     branch: "all",
     worktree: "all",
@@ -65,6 +66,16 @@ describe("matchesProject — This Project", () => {
     expect(matchesProject(s, sc)).toBe(true);
   });
 
+  it("excludes another repo that merely shares the folder name", () => {
+    const s = session({ id: "a", project: "api", projectKey: "/home/me/personal/api" });
+    const sc = scope({
+      project: "current",
+      currentProject: "/home/me/work/api",
+      workspaceResolved: true,
+    });
+    expect(matchesProject(s, sc)).toBe(false);
+  });
+
   it("spans sibling worktrees of the same repo", () => {
     const s = session({ id: "a", projectKey: "other" });
     const sc = scope({
@@ -85,6 +96,13 @@ describe("matchesProject — This Project", () => {
   it("shows everything while the workspace is still unresolved", () => {
     const s = session({ id: "a" });
     expect(matchesProject(s, scope({ project: "current" }))).toBe(true);
+  });
+
+  it("matches nothing once the host reports no folder open", () => {
+    const s = session({ id: "a", projectKey: "elsewhere", project: "elsewhere" });
+    expect(matchesProject(s, scope({ project: "current", workspaceResolved: true }))).toBe(false);
+    // "All Projects" still reaches every session.
+    expect(matchesProject(s, scope({ project: "all", workspaceResolved: true }))).toBe(true);
   });
 
   it("accepts a concrete selection by repoRoot or by project name", () => {
@@ -123,8 +141,11 @@ describe("matchesScope", () => {
     expect(matchesScope(old, { ...sc, branch: "main" })).toBe(false);
   });
 
-  it("never admits a deleted session", () => {
-    expect(matchesScope(recent, scope({ deleted: new Set(["recent"]) }))).toBe(false);
+  it("lets a filed session survive the date cutoff but never a branch filter", () => {
+    const sc = scope({ date: "week", folders: new Map([["old", "Work"]]) });
+    expect(matchesScope(old, sc)).toBe(true);
+    expect(matchesScope(old, { ...sc, date: "month" })).toBe(true);
+    expect(matchesScope(old, { ...sc, branch: "main" })).toBe(false);
   });
 
   describe("archive", () => {
@@ -139,15 +160,6 @@ describe("matchesScope", () => {
       const sc = scope({ archived: new Set(["recent"]), showArchived: true });
       expect(matchesScope(recent, sc)).toBe(true);
       expect(matchesScope(old, sc)).toBe(false);
-    });
-
-    it("still excludes a deleted session while viewing the archive", () => {
-      const sc = scope({
-        archived: new Set(["recent"]),
-        deleted: new Set(["recent"]),
-        showArchived: true,
-      });
-      expect(matchesScope(recent, sc)).toBe(false);
     });
 
     it("keeps applying the other filters inside the archive", () => {

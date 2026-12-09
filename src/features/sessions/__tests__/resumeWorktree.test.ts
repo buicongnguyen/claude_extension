@@ -6,6 +6,10 @@ const { checkout } = vi.hoisted(() => ({ checkout: vi.fn() }));
 vi.mock("child_process", () => ({ execFile: checkout, execFileSync: vi.fn() }));
 
 // Stub config so importing commands doesn't reach into real dirs.
+// The CLI's title settings live in the user's real ~/.claude; pin the default.
+const cliTitlePolicy = vi.hoisted(() => ({ writesTitle: true, fromRename: true }));
+vi.mock("../cliTitle", () => ({ readCliTitlePolicy: () => cliTitlePolicy }));
+
 vi.mock("../../../core/config", () => ({
   CLAUDE_DIR: "/tmp/irrelevant",
   HISTORY_FILE: "/tmp/irrelevant/history.jsonl",
@@ -31,6 +35,7 @@ vi.mock("../../../extension/terminal", () => ({
     return { show: () => {}, sendText: (t: string) => rec.sent.push(t) };
   },
   runInTerminal: (term: { sendText: (t: string) => void }, cmd: string) => term.sendText(cmd),
+  chainCommands: (first: string, second: string) => `${first} && ${second}`,
   validateGitRef: (n: string) => (/^[A-Za-z0-9._/-]+$/.test(n) ? n : null),
 }));
 
@@ -47,6 +52,9 @@ vi.mock("../../../extension/workspace", () => ({
 // Force terminal routing so resolveClaudeTarget never reaches the extension URI
 // path — this suite is about the worktree/branch decisions, not the surface.
 vi.mock("../../../extension/claudeCodeExtension", () => ({
+  // claudeCli looks the official extension up by id when `claude` is not on
+  // PATH — always the case on CI.
+  CLAUDE_CODE_EXTENSION_ID: "anthropic.claude-code",
   isClaudeCodeExtensionInstalled: () => false,
   openSessionInExtension: vi.fn(),
   openPromptInExtension: vi.fn(),
@@ -169,7 +177,7 @@ describe("resumeSession — worktree aware", () => {
 
     expect(warn.mock.calls[0][0]).toContain('but you\'re on "main"');
     expect(terminalCalls).toHaveLength(1);
-    expect(checkout).toHaveBeenCalledWith("git", ["checkout", "feature"], expect.objectContaining({ cwd: "/repo", windowsHide: true }), expect.any(Function));
+    expect(checkout).toHaveBeenCalledWith("git", ["checkout", "feature", "--"], expect.objectContaining({ cwd: "/repo", windowsHide: true }), expect.any(Function));
     expect(terminalCalls[0].sent).toEqual([`claude --resume ${sess.id}`]);
   });
 
@@ -199,7 +207,8 @@ describe("fresh recovery branch checkout", () => {
       .mockResolvedValueOnce("Old session closed — resume" as never)
       .mockResolvedValueOnce("Switch & Resume" as never);
     await resumeAfterAccountSwitch(sess.id, [sess]);
-    expect(checkout).toHaveBeenCalledWith("git", ["checkout", "feature"], expect.objectContaining({ cwd: "/repo" }), expect.any(Function));
+    // "--" pins "feature" as a branch: a same-named file is never restored.
+    expect(checkout).toHaveBeenCalledWith("git", ["checkout", "feature", "--"], expect.objectContaining({ cwd: "/repo" }), expect.any(Function));
     expect(terminalCalls).toHaveLength(1);
     expect(terminalCalls[0].sent).toEqual(["claude --resume sess-1"]);
   });

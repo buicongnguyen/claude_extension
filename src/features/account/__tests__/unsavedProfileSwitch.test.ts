@@ -8,20 +8,31 @@ const fixture = vi.hoisted(() => {
   const paths = require("path") as typeof import("path");
   const os = require("os") as typeof import("os");
   const home = fileSystem.mkdtempSync(paths.join(os.tmpdir(), "manager-unsaved-switch-"));
-  return { home, claude: paths.join(home, ".claude"), vault: paths.join(home, "vault") };
+  return { home, claude: paths.join(home, ".claude"), vault: paths.join(home, "vault"), json: paths.join(home, ".claude.json") };
 });
 vi.mock("os", async (original) => ({ ...(await original<typeof import("os")>()), homedir: () => fixture.home }));
-vi.mock("../../../core/config", () => ({ CLAUDE_DIR: fixture.claude }));
+vi.mock("../../../core/config", async (original) => ({
+  ...(await original<typeof import("../../../core/config")>()),
+  CLAUDE_DIR: fixture.claude,
+  SECURE_STORAGE_DIR: fixture.claude,
+  CLAUDE_JSON_FILE: fixture.json,
+}));
 vi.mock("fs", async (original) => ({ ...(await original<typeof import("fs")>()) }));
 
 import { closeProfileVault, initializeProfileVault } from "../profileVault";
-import { clearClaudeJsonCache } from "../claudeJsonCache";
+import { clearClaudeJsonCache } from "../../../core/claudeJsonCache";
 import { readAccountSnapshot, SNAPSHOT_FILE } from "../accountSnapshot";
 import { getActiveProfileSlug, listProfiles, saveProfile, switchProfile } from "../profiles";
-import { hasPendingSwitch, SWITCH_BACKUP } from "../liveSwitch";
 
 const originalPlatform = process.platform;
 const configFile = path.join(fixture.home, ".claude.json");
+/** The switch journal (upstream engine) and the 2.15 recovery copy: neither may be left behind. */
+const SWITCH_JOURNAL = `${configFile}.claude-manager-switch.bak`;
+const FORK_215_BACKUP = `${configFile}.manager-personal.bak`;
+function hasPendingSwitch() {
+  return fs.existsSync(SWITCH_JOURNAL) || fs.existsSync(FORK_215_BACKUP) ||
+    fs.existsSync(path.join(fixture.vault, ".switch-recovery.enc"));
+}
 const credentialsFile = path.join(fixture.claude, ".credentials.json");
 function login(account: string, email = `${account}@example.test`) {
   fs.writeFileSync(configFile, JSON.stringify({ oauthAccount: { accountUuid: account,
@@ -65,7 +76,6 @@ describe("unsaved outgoing account preservation", () => {
     expect(encryptedSlot("account-1")).toBe(originalA);
     expect(listProfiles().map((profile) => profile.slug)).toEqual(["account-1"]);
     expect(hasPendingSwitch()).toBe(false);
-    expect(fs.existsSync(SWITCH_BACKUP)).toBe(false);
 
     expect(saveProfile("Account 2").ok).toBe(true);
     expect(switchProfile("account-1").ok).toBe(true);
@@ -89,7 +99,8 @@ describe("unsaved outgoing account preservation", () => {
     const originalA = encryptedSlot("account-1");
     login("bob"); fs.writeFileSync(credentialsFile, "{synthetic interrupted write");
     const unreadableB = livePair();
-    expect(switchProfile("account-1")).toMatchObject({ ok: false, error: "unreadable-source" });
+    // Unparseable live credentials: the switch would lose them, so it refuses.
+    expect(switchProfile("account-1")).toMatchObject({ ok: false, error: "live-unreadable" });
     expect(livePair()).toEqual(unreadableB);
     expect(encryptedSlot("account-1")).toBe(originalA);
     expect(hasPendingSwitch()).toBe(false);
@@ -138,7 +149,7 @@ describe("saved account identity boundaries", () => {
   ])("refuses saving conflicting JWT $name without changing live or saved accounts", ({ claims }) => {
     login("alice"); expect(saveProfile("Account 1").ok).toBe(true);
     const originalA = encryptedSlot("account-1");
-    setToken(claims); const incompleteLogin = livePair();
+    setToken(claims as Record<string, string>); const incompleteLogin = livePair();
     const result = saveProfile("Account 2");
     expect(result).toMatchObject({ ok: false, error: "account-mismatch" });
     if (!result.ok) {
@@ -192,6 +203,5 @@ describe("unsaved login with unavailable config", () => {
     expect(fs.existsSync(configFile) ? fs.readFileSync(configFile, "utf8") : null).toBe(originalConfig);
     expect(encryptedSlot("account-1")).toBe(originalA);
     expect(hasPendingSwitch()).toBe(false);
-    expect(fs.existsSync(SWITCH_BACKUP)).toBe(false);
   });
 });

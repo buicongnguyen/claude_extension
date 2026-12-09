@@ -2,7 +2,7 @@
   "name": "claude-manager-personal",
   "displayName": "Claude Code Manager Personal",
   "description": "Personal fork of Claude Code Manager: encrypted saved accounts and safer terminal input handling.",
-  "version": "2.15.15",
+  "version": "2.21.1-personal.1",
   "publisher": "local-personal",
   "author": {
     "name": "Vishal Gupta",
@@ -11,7 +11,7 @@
   "license": "Apache-2.0",
   "icon": "media/marketplace-icon.png",
   "galleryBanner": {
-    "color": "#1a1a2e",
+    "color": "#0f0e0d",
     "theme": "dark"
   },
   "engines": {
@@ -21,13 +21,12 @@
   "packageManager": "pnpm@11.10.0",
   "categories": [
     "AI",
-    "Machine Learning",
-    "Visualization"
+    "Visualization",
+    "Other"
   ],
   "keywords": [
     "claude",
     "claude-code",
-    "claude-manager",
     "claude-code-manager",
     "anthropic",
     "claude code extension",
@@ -47,14 +46,15 @@
     "mcp",
     "mcp manager",
     "model-context-protocol",
-    "session manager",
-    "claude config",
     "vscode",
-    "vscode extension",
     "cursor",
     "windsurf",
-    "claude code cli",
-    "developer-tools"
+    "claude code usage",
+    "claude code history",
+    "claude code sessions",
+    "claude code plugins",
+    "quota",
+    "checkpoints"
   ],
   "activationEvents": [],
   "main": "./dist/extension.js",
@@ -103,6 +103,10 @@
         "title": "Claude Code Manager: Switch Account"
       },
       {
+        "command": "claudeManager.openExplorer",
+        "title": "Claude Code Manager: Open Sessions Explorer"
+      },
+      {
         "command": "claudeManager.exportBrain",
         "title": "Claude Code Manager: Export Brain…"
       },
@@ -112,7 +116,12 @@
       },
       {
         "command": "claudeManager.reload",
-        "title": "Claude Code Manager: Reload"
+        "title": "Claude Code Manager: Reload",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "claudeManager.showWelcomeTour",
+        "title": "Claude Code Manager: Show Welcome Tour"
       },
       {
         "command": "claudeManager.runDiagnostics",
@@ -127,6 +136,15 @@
         "title": "Claude Code Manager: Show Account Switch Log"
       }
     ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "claudeManager.reload",
+          "when": "view == claudeCodeManager.view || view == claudeCodeManager.secondaryView",
+          "group": "navigation"
+        }
+      ]
+    },
     "keybindings": [
       {
         "command": "claudeManager.open",
@@ -228,7 +246,7 @@
         "claudeManager.marketplaceMcpUrl": {
           "type": "string",
           "default": "https://mcp.so",
-          "description": "URL opened by the 'Browse MCP servers' button on the MCP tab. Override to point at a curated team registry."
+          "description": "URL opened by the 'Find more servers' link in the MCP tab's catalog. Override to point at a curated team registry."
         },
         "claudeManager.density": {
           "type": "string",
@@ -299,6 +317,12 @@
           "description": "Show View instead of Resume for a session that is already running in a terminal, including sessions started outside VS Code. This needs a SessionStart hook in ~/.claude/settings.json that records each session's id and process id locally — Claude Code Manager adds that entry while this is on and removes it when you turn it off. Sessions started from the sidebar are linked to their terminal either way.",
           "scope": "machine"
         },
+        "claudeManager.sessions.renameInClaudeCode": {
+          "type": "boolean",
+          "default": false,
+          "description": "Hand renames made in the sidebar to Claude Code, so the name shows in its prompt box, /resume and terminal title, and other sessions can message the session by it. A running session takes the name on its next prompt; any other session when it next starts. This needs a SessionStart and a UserPromptSubmit hook in ~/.claude/settings.json — Claude Code Manager adds them while this is on and removes them when you turn it off. Off, renames stay in the sidebar only. Your first rename asks which you want.",
+          "scope": "machine"
+        },
         "claudeManager.sessions.resumeIn": {
           "type": "string",
           "default": "auto",
@@ -348,11 +372,15 @@
     "test:integration": "node ./out/integration/runTest.js",
     "perf:fixtures": "node scripts/perf/generate-fixtures.mjs",
     "perf:measure": "node scripts/perf/measure.mjs",
-    "package:personal": "npm run build && npx --yes @vscode/vsce@3.6.2 package --no-dependencies --allow-missing-repository --no-rewrite-relative-links -o dist/claude-manager-personal-2.15.15.vsix"
+    "package:personal": "npm run build && npx --yes @vscode/vsce@3.6.2 package --no-dependencies --allow-missing-repository --no-rewrite-relative-links -o dist/"
   },
   "size-limit": [
     {
-      "path": "dist/extension.js",
+      "name": "extension host (entry + main bundle)",
+      "path": [
+        "dist/extension.js",
+        "dist/extension-main.js"
+      ],
       "limit": "400 KB"
     },
     {
@@ -378,7 +406,7 @@
     "@types/node": "^25.5.2",
     "@types/vscode": "1.90.0",
     "@vitest/coverage-v8": "^4.1.10",
-    "@vscode/test-electron": "^2.5.2",
+    "@vscode/test-electron": "^3.1.0",
     "esbuild": "^0.28.1",
     "glob": "^13.0.6",
     "happy-dom": "^20.11.1",

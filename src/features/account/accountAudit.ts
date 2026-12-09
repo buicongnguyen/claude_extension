@@ -36,6 +36,7 @@ export const ACCOUNT_AUDIT_CODES = [
   "no-active-account", "unsaved-active-account", "slug-exists", "slot-exists", "slot-missing", "not-signed-in",
   "copy-failed", "unreadable-source", "already-saved", "account-mismatch", "identity-unverified", "stale-confirmation",
   "recovery-required", "profile-unreadable", "storage-unavailable",
+  "identity-incomplete", "locked", "live-unreadable", "stale-source", "identity-settling", "keychain-unavailable", "switch-interrupted",
   "EACCES", "EPERM", "ENOENT", "EBUSY", "ENOSPC", "EIO", "EROFS", "ENOTDIR", "EISDIR", "EEXIST", "EMFILE", "ENFILE", "EINVAL", "ETIMEDOUT", "unknown",
 ] as const;
 export type AccountAuditEvent = typeof ACCOUNT_AUDIT_EVENTS[number];

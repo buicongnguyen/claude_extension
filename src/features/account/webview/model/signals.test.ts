@@ -32,12 +32,10 @@ const SUCCESS: QuotaSuccess = {
     sessionName: "",
     capturedAt: new Date().toISOString(),
     promptCache: null,
-    // An ordinary session: no worktree, no open PR, and a checkout whose
-    // origin Claude Code did not report. All three absent is the common
-    // shape, and it must render as nothing at all.
+    // An ordinary session: no worktree and no open PR.
+    // Both absent is the common shape, and it must render as nothing at all.
     pr: null,
     worktree: null,
-    repo: null,
   },
 };
 
@@ -57,6 +55,15 @@ describe("account signals", () => {
     expect(collapsedSections.value.has("account:usage")).toBe(true);
     toggleSection("usage");
     expect(isSectionCollapsed("usage")).toBe(false);
+  });
+
+  it("opens its sections but folds Usage's breakdown blocks", () => {
+    for (const id of ["profile", "quota", "usage"]) expect(isSectionCollapsed(id)).toBe(false);
+    for (const id of ["models", "projects", "tools", "mcp"]) {
+      expect(isSectionCollapsed(`usage.${id}`)).toBe(true);
+    }
+    toggleSection("usage.tools");
+    expect(isSectionCollapsed("usage.tools")).toBe(false);
   });
 
   it("produces a new Set per toggle (reactive identity changes)", () => {

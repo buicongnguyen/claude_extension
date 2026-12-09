@@ -4,16 +4,15 @@ import { initPersistence } from "../../../../webview/persistence";
 import type { VSCodeAPI } from "../../../../webview/types";
 import {
   applyDefaultFilters,
-  applyDelta,
   clearSelection,
   currentBranchSignal,
   currentProjectSignal,
-  deletedSignal,
   filterBranchSignal,
   filterDateSignal,
   filterProjectSignal,
   filterWorktreeSignal,
   filteredSignal,
+  foldersSignal,
   fullTextLoadingSignal,
   clearFullTextHits,
   markFullTextLoading,
@@ -21,14 +20,14 @@ import {
   getBranchOptions,
   getFiltered,
   getLastSessionGroup,
-  getProjects,
   getProjectOptions,
   getWorktree,
   getWorktreeOptions,
   hasWorktreeSessions,
   allGroupsCollapsed,
   collapsedGroupsSignal,
-  groupLabelsSignal,
+  groupKeysSignal,
+  setFolders,
   setGroupsCollapsed,
   initFilterPersistence,
   pruneUnmatchedFilters,
@@ -88,14 +87,6 @@ describe("sessions signals", () => {
   beforeEach(() => _resetSessionsSignals());
 
   describe("getFiltered", () => {
-    it("hides deleted sessions", () => {
-      sessionsSignal.value = [session({ id: "a" }), session({ id: "b" })];
-      deletedSignal.value = new Set(["a"]);
-      filterProjectSignal.value = "all";
-      filterDateSignal.value = "all";
-      const ids = getFiltered().map((s) => s.id);
-      expect(ids).toEqual(["b"]);
-    });
 
     it("narrows to current project when known", () => {
       sessionsSignal.value = [
@@ -113,6 +104,19 @@ describe("sessions signals", () => {
       currentProjectSignal.value = "";
       filterProjectSignal.value = "current";
       filterDateSignal.value = "all";
+      expect(getFiltered()).toHaveLength(2);
+    });
+
+    it("shows nothing for This Project when the window has no folder open", () => {
+      sessionsSignal.value = [
+        session({ id: "a", projectKey: "alpha", project: "alpha" }),
+        session({ id: "b", projectKey: "beta", project: "beta" }),
+      ];
+      setWorkspacePath("");
+      filterProjectSignal.value = "current";
+      filterDateSignal.value = "all";
+      expect(getFiltered()).toEqual([]);
+      filterProjectSignal.value = "all";
       expect(getFiltered()).toHaveLength(2);
     });
 
@@ -140,6 +144,32 @@ describe("sessions signals", () => {
       expect(out[0]?.id).toBe("pin");
       // 20 unpinned + 1 pinned
       expect(out).toHaveLength(21);
+    });
+
+    it("recent mode keeps filed sessions past the 20 cap", () => {
+      const many = Array.from({ length: 30 }, (_, i) =>
+        session({ id: `s${i}`, endTime: i }),
+      );
+      sessionsSignal.value = [...many, session({ id: "filed", endTime: -1 })];
+      foldersSignal.value = new Map([["filed", "Work"]]);
+      filterProjectSignal.value = "all";
+      filterDateSignal.value = "recent";
+      const out = getFiltered();
+      expect(out.map((s) => s.id)).toContain("filed");
+      expect(out).toHaveLength(21);
+    });
+
+    it("week filter keeps a filed session older than the window", () => {
+      const now = Date.now();
+      sessionsSignal.value = [
+        session({ id: "fresh", endTime: now }),
+        session({ id: "filedOld", endTime: now - 14 * 86400000 }),
+        session({ id: "unfiledOld", endTime: now - 14 * 86400000 }),
+      ];
+      foldersSignal.value = new Map([["filedOld", "Work"]]);
+      filterProjectSignal.value = "all";
+      filterDateSignal.value = "week";
+      expect(getFiltered().map((s) => s.id)).toEqual(["fresh", "filedOld"]);
     });
 
     it("bypasses the recent-20 cap while a search query is active", () => {
@@ -272,16 +302,7 @@ describe("sessions signals", () => {
     });
   });
 
-  describe("getProjects / getBranches", () => {
-    it("orders projects with current first then by activity", () => {
-      sessionsSignal.value = [
-        session({ id: "a", project: "alpha", projectKey: "alpha", endTime: 10 }),
-        session({ id: "b", project: "beta", projectKey: "beta", endTime: 99 }),
-      ];
-      currentProjectSignal.value = "alpha";
-      expect(getProjects()).toEqual(["alpha", "beta"]);
-    });
-
+  describe("getBranches", () => {
     it("lists distinct branches with (no branch) last", () => {
       sessionsSignal.value = [
         session({ id: "a", branch: "main" }),
@@ -293,6 +314,12 @@ describe("sessions signals", () => {
   });
 
   describe("getLastSessionGroup", () => {
+    it("restores nothing when the window has no folder open", () => {
+      sessionsSignal.value = [session({ id: "a", projectKey: "alpha", project: "alpha" })];
+      setWorkspacePath("");
+      expect(getLastSessionGroup()).toEqual([]);
+    });
+
     it("returns the N most recent sessions, oldest first", () => {
       const now = Date.now();
       sessionsSignal.value = [
@@ -321,17 +348,6 @@ describe("sessions signals", () => {
         "yesterday1",
         "today",
       ]);
-    });
-
-    it("excludes deleted sessions", () => {
-      sessionsSignal.value = [
-        session({ id: "a", endTime: 30 }),
-        session({ id: "b", endTime: 20 }),
-      ];
-      deletedSignal.value = new Set(["a"]);
-      currentProjectSignal.value = "";
-      restoreCountSignal.value = 4;
-      expect(getLastSessionGroup().map((s) => s.id)).toEqual(["b"]);
     });
 
     it("narrows to the current project by projectKey outside a worktree", () => {
@@ -381,37 +397,6 @@ describe("sessions signals", () => {
     });
   });
 
-  describe("applyDelta", () => {
-    const base = [session({ id: "a" }), session({ id: "b" })];
-
-    it("adds new sessions", () => {
-      const out = applyDelta(base, { added: [session({ id: "c" })] });
-      expect(out.map((s) => s.id).sort()).toEqual(["a", "b", "c"]);
-    });
-
-    it("replaces updated sessions by id", () => {
-      const out = applyDelta(base, { updated: [session({ id: "a", name: "renamed" })] });
-      expect(out.find((s) => s.id === "a")?.name).toBe("renamed");
-      expect(out).toHaveLength(2);
-    });
-
-    it("removes sessions by id", () => {
-      const out = applyDelta(base, { removed: ["a"] });
-      expect(out.map((s) => s.id)).toEqual(["b"]);
-    });
-
-    it("does not mutate the input array", () => {
-      const input = [...base];
-      applyDelta(input, { added: [session({ id: "z" })], removed: ["a"] });
-      expect(input.map((s) => s.id)).toEqual(["a", "b"]);
-    });
-
-    it("treats an unknown update as an addition", () => {
-      const out = applyDelta(base, { updated: [session({ id: "new" })] });
-      expect(out.map((s) => s.id).sort()).toEqual(["a", "b", "new"]);
-    });
-  });
-
   describe("selection helpers", () => {
     it("toggles selection membership", () => {
       toggleSelected("x");
@@ -441,17 +426,17 @@ describe("sessions signals", () => {
   });
 
   describe("setWorkspacePath", () => {
-    it("derives a lowercased project name from the tail segment", () => {
-      setWorkspacePath("C:/Users/me/Projects/MyApp");
-      expect(currentProjectSignal.value).toBe("myapp");
+    it("derives the projectKey from the full workspace path", () => {
+      setWorkspacePath("C:\\Users\\me\\Projects\\MyApp\\");
+      expect(currentProjectSignal.value).toBe("c:/users/me/projects/myapp");
     });
 
-    it("leaves the project filter untouched when no workspace (getFiltered shows all)", () => {
+    it("leaves the project filter untouched when no workspace", () => {
       // Regression: flipping "current" -> "all" here was captured by the
       // persistence effect and durably corrupted the user's "This Project"
       // choice on the cold-start race where the workspace reads empty for one
-      // tick. The filter must stay "current"; getFiltered handles the empty
-      // currentProject by showing everything.
+      // tick. The filter must stay "current"; the folder arriving a tick
+      // later re-scopes the list on its own.
       filterProjectSignal.value = "current";
       setWorkspacePath("");
       expect(filterProjectSignal.value).toBe("current");
@@ -479,16 +464,6 @@ describe("sessions signals", () => {
       expect(opts[1]).toMatchObject({ value: "all", count: 3 });
       const alpha = opts.find((o) => o.value === "alpha");
       expect(alpha?.count).toBe(2);
-    });
-
-    it("excludes deleted sessions from every count", () => {
-      sessionsSignal.value = [
-        session({ id: "a", project: "alpha", projectKey: "alpha" }),
-        session({ id: "b", project: "alpha", projectKey: "alpha" }),
-      ];
-      deletedSignal.value = new Set(["b"]);
-      const all = getProjectOptions().find((o) => o.value === "all");
-      expect(all?.count).toBe(1);
     });
   });
 
@@ -693,18 +668,31 @@ describe("sessions signals", () => {
         session({ id: "a", endTime: Date.now() }),
         session({ id: "b", endTime: Date.now() - 3 * 86400000 }),
       ];
-      expect(groupLabelsSignal.value.length).toBe(2);
-      setGroupsCollapsed([groupLabelsSignal.value[0]], true);
+      expect(groupKeysSignal.value.length).toBe(2);
+      setGroupsCollapsed([groupKeysSignal.value[0]], true);
       expect(allGroupsCollapsed.value).toBe(false);
 
-      setGroupsCollapsed(groupLabelsSignal.value, true);
+      setGroupsCollapsed(groupKeysSignal.value, true);
       expect(allGroupsCollapsed.value).toBe(true);
+    });
+
+    it("tracks a folder section by its key, apart from a same-named date section", () => {
+      filterDateSignal.value = "all";
+      filterProjectSignal.value = "all";
+      sessionsSignal.value = [
+        session({ id: "a", endTime: Date.now() }),
+        session({ id: "b", endTime: Date.now() }),
+      ];
+      setFolders({ b: "Today" });
+      expect(groupKeysSignal.value).toEqual(["Today", "folder:Today"]);
+      setGroupsCollapsed(["folder:Today"], true);
+      expect(allGroupsCollapsed.value).toBe(false);
     });
 
     it("is false with no sections at all — there is nothing to unfold", () => {
       filterProjectSignal.value = "all";
       sessionsSignal.value = [];
-      expect(groupLabelsSignal.value).toEqual([]);
+      expect(groupKeysSignal.value).toEqual([]);
       expect(allGroupsCollapsed.value).toBe(false);
     });
   });

@@ -2,11 +2,44 @@
  * Path constants for Claude CLI data directories.
  * Pure Node.js — no VS Code dependency.
  */
+import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
+import {
+  claudeConfigDir,
+  claudeGlobalConfigFile,
+  claudeSecureStorageDir,
+  type ClaudeEnv,
+  publishedClaudeEnv,
+} from "./claudeHome";
 
-/** Root directory for Claude CLI data (~/.claude) */
-export const CLAUDE_DIR: string = path.join(os.homedir(), ".claude");
+/**
+ * The environment Claude Code resolves its paths from, fixed for the life of
+ * this process. Every path below is a module-level constant evaluated on
+ * load, so the extension's entry bundle resolves and publishes this before
+ * the main bundle loads; a later change asks for a window reload
+ * (src/extension/claudeConfigDir.ts).
+ */
+export const CLAUDE_ENV: ClaudeEnv = publishedClaudeEnv();
+
+/** Root directory for Claude CLI data: `CLAUDE_CONFIG_DIR`, else ~/.claude. */
+export const CLAUDE_DIR: string = claudeConfigDir(CLAUDE_ENV, os.homedir());
+
+/**
+ * Claude Code's main config file: account identity, per-project trust and
+ * MCP approvals, user-scope MCP servers. `~/.claude.json` by default — a
+ * sibling of ~/.claude — but `<CLAUDE_CONFIG_DIR>/.claude.json` when the
+ * directory is moved, so it is not derivable from CLAUDE_DIR alone. A
+ * legacy `<config dir>/.config.json` or a custom OAuth server changes it
+ * too; see claudeGlobalConfigFile.
+ */
+export const CLAUDE_JSON_FILE: string = claudeGlobalConfigFile(CLAUDE_ENV, os.homedir());
+
+/**
+ * Directory holding `.credentials.json`. The config dir unless
+ * `CLAUDE_SECURESTORAGE_CONFIG_DIR` moves the credential store on its own.
+ */
+export const SECURE_STORAGE_DIR: string = claudeSecureStorageDir(CLAUDE_ENV, os.homedir());
 
 /** Path to the global history.jsonl file */
 export const HISTORY_FILE: string = path.join(CLAUDE_DIR, "history.jsonl");
@@ -22,11 +55,15 @@ export const SESSIONS_DIR: string = path.join(CLAUDE_DIR, "sessions");
  * (`~/.claude/file-history/<sessionId>/<pathHash>@v<N>`). Each blob is the
  * full contents of one file at one point in a session; there is no index
  * file — the path↔blob mapping only exists in the session transcript's
- * `file-history-snapshot` lines. Claude Code prunes this tree on its own
+ * `file-history-snapshot` lines and its `file-history-delta` records (the
+ * first backups of files no snapshot listed). Claude Code prunes this tree on its own
  * `cleanupPeriodDays` schedule, so a blob the transcript still cites can
  * legitimately be gone.
  */
 export const FILE_HISTORY_DIR: string = path.join(CLAUDE_DIR, "file-history");
+
+/** Per-session environment Claude Code keeps for each session (`session-env/<id>`). */
+export const SESSION_ENV_DIR: string = path.join(CLAUDE_DIR, "session-env");
 
 /** Path to the extension's user state file (pins/deletes) */
 export const STATE_FILE: string = path.join(CLAUDE_DIR, ".csm-state.json");
@@ -45,8 +82,69 @@ export const SETTINGS_FILE: string = path.join(CLAUDE_DIR, "settings.json");
 export type ClaudeSettingsScope = "global" | "project" | "local";
 
 /**
+ * Canonical form of a path for identity comparison: symlinks resolved and
+ * case folded on the platforms whose default filesystems are
+ * case-insensitive. Use it wherever two spellings of one file must land on
+ * one key.
+ *
+ * Symlinks are resolved through the deepest ancestor that exists, so a file
+ * not created yet keys the same as it will once it exists — resolving only
+ * an existing path would key `<linked dir>/settings.local.json` one way
+ * before its first write and another way after.
+ */
+export function canonicalPath(p: string): string {
+  const resolved = path.resolve(p);
+  let real = resolved;
+  const missing: string[] = [];
+  for (let head = resolved; ; head = path.dirname(head)) {
+    try {
+      real = path.join(fs.realpathSync(head), ...missing);
+      break;
+    } catch {
+      // not on disk — try its parent, keeping this segment lexical
+      if (path.dirname(head) === head) break;
+      missing.unshift(path.basename(head));
+    }
+  }
+  return process.platform === "win32" || process.platform === "darwin"
+    ? real.toLowerCase()
+    : real;
+}
+
+/**
+ * The workspace's own `.claude` directory (project skills, agents, commands,
+ * settings.json), or null when it has none: the workspace is the home folder,
+ * or its `.claude` IS the user-level config dir. Reading it anyway lists every
+ * user-level item a second time as "project", and writing it edits user-level
+ * files while the user believes they are changing the project.
+ *
+ * The workspace is compared with the home folder, not only `<ws>/.claude` with
+ * CLAUDE_DIR: before Claude Code's first run ~/.claude does not exist, so
+ * neither side canonicalises and a symlinked home slipped through as a
+ * project — while the workspace and home always exist on disk. The home check
+ * applies only to the default config dir: with `CLAUDE_CONFIG_DIR` set,
+ * ~/.claude is no longer user-level, and Claude Code run in ~ reads it as
+ * that folder's project settings.
+ */
+export function projectClaudeDir(workspacePath: string): string | null {
+  const dir = path.join(workspacePath, ".claude");
+  const isHome = canonicalPath(workspacePath) === canonicalPath(os.homedir());
+  if (isHome && !CLAUDE_ENV.CLAUDE_CONFIG_DIR) return null;
+  if (canonicalPath(dir) === canonicalPath(CLAUDE_DIR)) return null;
+  return dir;
+}
+
+/**
  * Resolve the settings file path for a scope. Project/local scopes
  * need a workspace; without one they resolve to null.
+ *
+ * Project scope also resolves to null when the workspace has no project
+ * dir of its own ({@link projectClaudeDir}). Then "project" settings.json is
+ * literally the global settings.json: returning it let project-scoped edits
+ * silently change global settings, and made the statusline self-heal see the
+ * global tap as a "poisoned project tap" and delete it on every activation.
+ * Local scope stays: ~/.claude/settings.local.json is a separate file, and
+ * it is where Claude Code records MCP approvals for a session run in ~.
  */
 export function claudeSettingsPath(
   scope: ClaudeSettingsScope,
@@ -54,8 +152,9 @@ export function claudeSettingsPath(
 ): string | null {
   if (scope === "global") return SETTINGS_FILE;
   if (!workspacePath) return null;
-  const name = scope === "local" ? "settings.local.json" : "settings.json";
-  return path.join(workspacePath, ".claude", name);
+  if (scope === "local") return path.join(workspacePath, ".claude", "settings.local.json");
+  const dir = projectClaudeDir(workspacePath);
+  return dir === null ? null : path.join(dir, "settings.json");
 }
 
 /**
@@ -176,3 +275,22 @@ export const SESSION_ACTIVE_FILE: string = path.join(
   CLAUDE_MANAGER_DIR,
   "active-sessions.json",
 );
+
+/**
+ * Rename hook script: a tiny Node program Claude CLI runs on SessionStart
+ * and UserPromptSubmit. When a rename made in the sidebar is pending for the
+ * session, it hands Claude Code the new name as the hook's `sessionTitle`,
+ * which the CLI saves as a real rename. Stable path so settings.json hook
+ * entries survive extension updates.
+ */
+export const SESSION_RENAME_TAP_FILE: string = path.join(
+  CLAUDE_MANAGER_DIR,
+  "session-rename-tap.js",
+);
+
+/**
+ * Renames made in the sidebar that Claude Code has not applied yet, one
+ * `<sessionId>.json` file each. One file per session, so the hook claiming
+ * one session's rename never races the extension writing another's.
+ */
+export const PENDING_RENAMES_DIR: string = path.join(CLAUDE_MANAGER_DIR, "pending-renames");

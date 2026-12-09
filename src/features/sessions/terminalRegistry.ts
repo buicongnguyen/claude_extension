@@ -9,6 +9,7 @@ export interface TerminalRegistry {
   unregister?(sessionId: string, terminal: vscode.Terminal, source: TerminalBindingSource): void;
   has(sessionId: string): boolean;
   view(sessionId: string): boolean;
+  rename(sessionId: string, name: string): Promise<boolean>;
   ids(): string[];
   onChange(cb: (ids: string[]) => void): vscode.Disposable;
   dispose(): void;
@@ -158,6 +159,18 @@ export function createTerminalRegistry(): TerminalRegistry {
       const binding = byId.get(sessionId);
       if (!binding) return false;
       binding.terminal.show(false); return true;
+    },
+    // VS Code can rename only the active terminal, so the session's tab is
+    // made active first. `preserveFocus` keeps the keyboard where the user
+    // typed the rename. The new name is a fixed title, which VS Code shows
+    // ahead of anything the CLI writes — the sidebar rename outranks the
+    // CLI's titles too.
+    async rename(sessionId, name) {
+      const binding = byId.get(sessionId);
+      if (!binding || !name) return false;
+      binding.terminal.show(true);
+      await vscode.commands.executeCommand("workbench.action.terminal.renameWithArg", { name });
+      return true;
     },
     ids: () => [...byId.keys()],
     onChange(cb) { listeners.add(cb); return { dispose: () => listeners.delete(cb) }; },

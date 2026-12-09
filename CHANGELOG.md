@@ -1,10 +1,62 @@
 # Changelog
 
+## [2.21.1-personal.1] - 2026-12-09
+
+Merged upstream 2.21.1 (all 2.16–2.21 changes below) into the personal fork. The fork keeps its email-first "Log in as a new account", account-focused mode, Wait and auto-continue, and the brain import/export and global MCP safety checks; account and config locks now use upstream's shared lock module.
+
 ## [2.15.6 Personal] - 2026-10-01
 
 Account mutations now read fresh credentials and preserve recovery state on read errors. Lock heartbeats survive blocking operations and preserve replacement owners. Brain imports accept only portable settings surfaces and refuse linked paths or damaged live config. Global MCP edits serialize with account changes and authentication rejects unsafe names. Task continuation handles sibling worktrees, restored terminals, process ancestry and the selected workspace branch.
 
 See [review fixes and validation](docs/REVIEW-FIXES-2.15.6.md).
+
+## [2.21.1] - 2026-11-18
+
+New sessions in Python projects open Claude reliably: launches now wait for the venv activation (or any other startup command) to finish instead of racing it, and slash commands and prompts typed into Claude are timed from its actual launch.
+
+See [docs/releases/v2.21.1.md](docs/releases/v2.21.1.md) for full details.
+
+## [2.21.0] - 2026-10-30
+
+Rename a session in the sidebar and Claude Code renames it too — prompt box, /resume, terminal title — even mid-session; terminal tabs follow the session's name live; and Delete now really deletes a session from disk.
+
+See [docs/releases/v2.21.0.md](docs/releases/v2.21.0.md) for full details.
+
+## [2.20.1] - 2026-10-13
+
+Sessions you file into a folder now stay in the sidebar whatever the date filter, the same way pinned sessions do.
+
+See [docs/releases/v2.20.1.md](docs/releases/v2.20.1.md) for full details.
+
+## [2.20.0] - 2026-10-12
+
+Organize your sessions: file them into folders, manage everything in a new Sessions Explorer laid out like a file manager, and open any session full width in its own editor tab.
+
+See [docs/releases/v2.20.0.md](docs/releases/v2.20.0.md) for full details.
+
+## [2.19.0] - 2026-10-11
+
+A clearer Marketplace listing — a name, description and keywords that say what the extension does — and a rebuilt website with a page for every tab, guides, editor notes and honest comparisons.
+
+See [docs/releases/v2.19.0.md](docs/releases/v2.19.0.md) for full details.
+
+## [2.18.0] - 2026-10-03
+
+The Config tab is regrouped into focused sections with less text, info tips now work from the keyboard, and the Quota card keeps your 5-hour window visible between resets.
+
+See [docs/releases/v2.18.0.md](docs/releases/v2.18.0.md) for full details.
+
+## [2.17.0] - 2026-10-02
+
+Claude Code Manager no longer corrupts Claude Code's settings, MCP approvals, sessions or logins, catches up with how Claude Code 2.1.287 stores things, and adds an MCP server catalog and a plugin marketplace browser.
+
+See [docs/releases/v2.17.0.md](docs/releases/v2.17.0.md) for full details.
+
+## [2.16.0] - 2026-09-30
+
+Your 5-hour and weekly quota now live in the status bar, the Quota card points you to claude.ai's free limit reset when you're near a cap, and Config and Account open on what matters instead of every section at once.
+
+See [docs/releases/v2.16.0.md](docs/releases/v2.16.0.md) for full details.
 
 ## [2.15.1] - 2026-09-20
 

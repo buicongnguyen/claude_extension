@@ -5,6 +5,7 @@
 
 import type { HooksWebviewMessage } from "../hooks/types";
 import type { WorktreeRef } from "../../extension/worktrees";
+import type { DetailMode } from "../../shared/protocol/messages";
 
 export type { WorktreeRef } from "../../extension/worktrees";
 
@@ -35,8 +36,12 @@ export interface Session {
   /** All user prompts in chronological order */
   prompts: string[];
   /**
-   * Lowercased project name. Pre-computed at parse time so case-insensitive
-   * project filter matching does not allocate strings on every keystroke.
+   * The project's identity: its path normalised by `normPath` (forward
+   * slashes, no trailing slash, lowercased). The full path, not the folder
+   * name — `~/work/api` and `~/personal/api` are different projects, and
+   * keying on the name merged them in "This Project" and rewrote one's
+   * Resume path to the other's. Lowercasing keeps path-casing variants
+   * (Windows drive letters, macOS case-insensitive volumes) as one project.
    */
   projectKey: string;
   /**
@@ -68,7 +73,17 @@ export interface Session {
    * host to drive incremental UI updates without a full reparse.
    */
   liveUpdatedAt?: number;
+  /**
+   * Which of the CLI's own titles `name` came from, when it came from one.
+   * Absent for every other source (an extension rename, a transcript
+   * `/rename`, a summary, a slug). Lets a resumed session's terminal tab
+   * follow the title `claude` writes, which then shows this same name.
+   */
+  nameSource?: CliNameSource;
 }
+
+/** The CLI-written titles a session name can come from. */
+export type CliNameSource = "custom-title" | "ai-title";
 
 /** A session with a page of its message transcript loaded. */
 export interface SessionDetail extends Session {
@@ -79,7 +94,7 @@ export interface SessionDetail extends Session {
   /** Total messages across the entire session (for toggle visibility) */
   totalMessages?: number;
   /** Which page is loaded: "first" (earliest) or "last" (most recent) */
-  detailMode?: "first" | "last";
+  detailMode?: DetailMode;
   /**
    * Echo of the query string used when producing this detail. When
    * non-empty, `messages` contains every match across the whole
@@ -157,7 +172,24 @@ export interface Message {
   usage?: MessageUsage;
   /** Model id for assistant messages ("claude-opus-4-7", etc.). */
   model?: string;
+  /**
+   * Set on a `user`-role record Claude Code injected rather than the
+   * person typed (see ./turnOrigin). Absent on human prompts, tool
+   * results and assistant turns.
+   */
+  injected?: InjectedTurnKind;
 }
+
+/**
+ * Who, other than the person, put a `user`-role record into the
+ * transcript:
+ *  - `task-notification` — a background task or subagent reporting back
+ *  - `peer` — a message sent from another Claude session
+ *  - `channel` — a message pushed in by an MCP channel server
+ *  - `system` — anything else Claude Code adds as context (`isMeta`
+ *    records such as skill bodies and command caveats, auto-continuations)
+ */
+export type InjectedTurnKind = "task-notification" | "peer" | "channel" | "system";
 
 // ── Grouping & Statistics ──
 
@@ -253,6 +285,18 @@ export interface SessionEntry {
   gitBranch?: string;
   /** Claude CLI version */
   version?: string;
+  /** True on records Claude Code adds as context, never typed by the person. */
+  isMeta?: boolean;
+  /**
+   * Who produced a `user`-role record (Claude Code 2.1.25x+). `kind` is
+   * "human" for anything the person typed, queued or accepted; other
+   * kinds ("task-notification", "peer", "channel", "auto-continuation", …)
+   * mark injected turns. Absent on older transcripts and on tool results.
+   */
+  origin?: { kind?: string };
+  /** Older spelling of the same classification ("human",
+   *  "task_notification", "peer"), written alongside or instead of `origin`. */
+  turnOrigin?: string;
 }
 
 // ── Extension <-> Webview Messages ──
@@ -261,7 +305,6 @@ export interface SessionEntry {
 export type ExtensionMessage =
   | { type: "sessions"; data: SessionGroup[]; stats: Stats }
   | { type: "sessionDetail"; data: SessionDetail }
-  | { type: "projects"; data: string[] }
   | { type: "workspacePath"; data: string }
   /**
    * Current git branch of the workspace, resolved via the VS Code Git
@@ -272,10 +315,13 @@ export type ExtensionMessage =
   | {
       type: "userState";
       pinned: string[];
-      deleted: string[];
       renames: Record<string, string>;
       /** Session IDs the user archived — hidden from the default list. */
       archived: string[];
+      /** Session ID -> folder name, for sessions the user filed. */
+      folders: Record<string, string>;
+      /** Every folder, empty ones included. */
+      folderNames: string[];
     }
   | { type: "navigateList" }
   | { type: "error"; message: string }
@@ -304,14 +350,7 @@ export type ExtensionMessage =
    * Session IDs currently backed by a temp (ephemeral) run — the webview
    * marks these rows with a "Temp" badge and offers "Make permanent".
    */
-  | { type: "tempSessions"; ids: string[] }
-  /**
-   * Sent after a `reloadAll` round-trip finishes (or after the
-   * `claudeManager.reload` command runs). The webview clears its
-   * browser-side caches (quota cache, full-text result echoes) and
-   * may flash a transient "Reloaded" acknowledgement.
-   */
-  | { type: "reloadComplete" };
+  | { type: "tempSessions"; ids: string[] };
 
 /** Messages sent from the webview to the extension host. */
 export type WebviewMessage =
@@ -324,9 +363,9 @@ export type WebviewMessage =
    */
   | { type: "markDemoSeen" }
   | { type: "continueLastSession" }
-  | { type: "getSessionDetail"; sessionId: string; mode?: "first" | "last"; query?: string }
-  | { type: "search"; query: string }
-  | { type: "filter"; project?: string; branch?: string; dateRange?: [number, number] }
+  | { type: "getSessionDetail"; sessionId: string; mode?: DetailMode; query?: string }
+  /** Open this session's detail in its own editor tab, full width. */
+  | { type: "openSessionPanel"; sessionId: string }
   | { type: "resumeSession"; sessionId: string; entrypoint?: string; projectPath?: string; fresh?: boolean; continueTask?: boolean }
   | { type: "waitAndContinueSession"; sessionId: string }
   /**
@@ -348,8 +387,20 @@ export type WebviewMessage =
   | { type: "archiveSession"; sessionId: string }
   | { type: "unarchiveSession"; sessionId: string }
   | { type: "archiveSessions"; sessionIds: string[] }
-  | { type: "deleteSession"; sessionId: string }
+  /** Host asks which folder (or a new one) and files every id there. */
+  | { type: "moveToFolder"; sessionIds: string[] }
+  /** File sessions straight into `folder` ("" unfiles) — drag and drop, no prompt. */
+  | { type: "fileSessions"; sessionIds: string[]; folder: string }
+  /** Host asks for a name, creates the folder, and files any ids given into it. */
+  | { type: "createFolder"; sessionIds?: string[] }
+  /** Open the sessions explorer editor tab. */
+  | { type: "openExplorer" }
+  /** Host asks for the new name, then re-files the folder's sessions. */
+  | { type: "renameFolder"; folder: string }
+  /** Drop the folder; its sessions return to the date sections. */
+  | { type: "removeFolder"; folder: string }
   | { type: "renameSession"; sessionId: string }
+  /** Permanently delete one session after the host's confirm modal. */
   | { type: "confirmDelete"; sessionId: string; callback?: string }
   | { type: "copyCommand"; sessionId: string }
   | { type: "copyMarkdown"; sessionId: string }
@@ -494,9 +545,8 @@ export type WebviewMessage =
    */
   | { type: "bulkPinSessions"; ids: string[]; pin: boolean }
   /**
-   * Bulk-delete with a single host-side confirm modal. The host
-   * shows the count, then loops `deleteSession` and emits one
-   * userState reply.
+   * Bulk permanent delete with a single host-side confirm modal; the
+   * host deletes every session's files, then re-pushes the list.
    */
   | { type: "bulkDeleteSessions"; ids: string[] }
   /**

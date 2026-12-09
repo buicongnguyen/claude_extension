@@ -24,6 +24,27 @@ describe("McpItem", () => {
     expect(screen.getByText("node serve")).toBeTruthy();
   });
 
+  it("shows the needs-approval badge only for a pending server", () => {
+    const { rerender } = render(
+      h(McpItem, {
+        server: srv({ name: "files", scope: "project", pendingApproval: true }),
+        active: false,
+        onSelect: vi.fn(),
+        onCopyName: vi.fn(),
+      }),
+    );
+    expect(screen.getByText("needs approval")).toBeTruthy();
+    rerender(
+      h(McpItem, {
+        server: srv({ name: "files", scope: "project" }),
+        active: false,
+        onSelect: vi.fn(),
+        onCopyName: vi.fn(),
+      }),
+    );
+    expect(screen.queryByText("needs approval")).toBeNull();
+  });
+
   it("invokes onSelect when the row is clicked", () => {
     const onSelect = vi.fn();
     render(
@@ -52,6 +73,22 @@ describe("McpItem", () => {
     fireEvent.click(screen.getByTitle("Copy name"));
     expect(onCopyName).toHaveBeenCalledWith("files");
     expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("offers the switch for a local server and reports its off state", () => {
+    const onToggle = vi.fn();
+    const server = srv({ name: "loc", scope: "local", disabled: true });
+    render(h(McpItem, { server, active: false, onSelect: vi.fn(), onCopyName: vi.fn(), onToggle }));
+    const sw = screen.getByRole("switch");
+    expect(sw.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(sw);
+    expect(onToggle).toHaveBeenCalledWith(server);
+  });
+
+  it("has no switch for a legacy-file server", () => {
+    const server = srv({ name: "old", scope: "global", legacyFile: true });
+    render(h(McpItem, { server, active: false, onSelect: vi.fn(), onCopyName: vi.fn(), onToggle: vi.fn() }));
+    expect(screen.queryByRole("switch")).toBeNull();
   });
 
   it("shows disabled + read-only markers for a disabled plugin server", () => {

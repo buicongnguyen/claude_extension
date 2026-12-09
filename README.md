@@ -1,6 +1,6 @@
 # Claude Code Manager Personal
 
-A personal fork of [Claude Code Manager](https://github.com/vishalguptax/claude-code-manager), based on **2.15.1**, commit `c9a8181c8d2ef5ba25199517c2bde6ff04ef9531`. This fork is **2.15.15**, extension ID `local-personal.claude-manager-personal`. It is not an official Anthropic extension or a release by the upstream maintainer.
+A personal fork of [Claude Code Manager](https://github.com/vishalguptax/claude-code-manager), first copied from **2.15.1** (commit `c9a8181c8d2ef5ba25199517c2bde6ff04ef9531`) and now merged with upstream **2.21.1**. This fork is **2.21.1-personal.1**, extension ID `local-personal.claude-manager-personal`. It is not an official Anthropic extension or a release by the upstream maintainer.
 
 It keeps the upstream session browser, account picker, usage display, MCP configuration and other tools. The changes focus on saving two accounts and switching manually between them.
 
@@ -22,6 +22,7 @@ Version 2.15.10 starts in **Account-focused mode** by default. It opens Account 
 
 ## Changes
 
+- Version 2.21.1-personal.1 merges upstream 2.16–2.21.1 (see [upstream's README](docs/UPSTREAM-README.md) and [CHANGELOG](CHANGELOG.md)) and keeps this fork's account, auto-continue and safety changes. Account and config locks now use upstream's shared lock module, so the fork's lock heartbeat is gone.
 - Version 2.15.15 changes “Log in as a new account” to ask for the other email and run `claude auth login --claudeai --email` directly. It does not log out first. The email prefills the browser form; verify the browser account before authorizing and save the new profile after login succeeds.
 - Version 2.15.14 adds a trash button and selectable delete confirmation for unreadable saved profiles, and reports deletion failures. Deleting a profile leaves the live Claude login unchanged.
 - Version 2.15.13 detects conflicting local account details, prevents stale names from replacing saved account labels, and safely repairs identity metadata on an explicit account selection when the live credentials exactly match an existing snapshot. See [account identity fixes](docs/ACCOUNT-IDENTITY-2.15.13.md).

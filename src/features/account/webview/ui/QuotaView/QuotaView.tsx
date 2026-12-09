@@ -1,5 +1,6 @@
 /**
- * Quota section — rolling 5-hour / 7-day subscription utilization, read
+ * Quota section — rolling 5-hour / 7-day subscription utilization (plus a
+ * Claude gateway's spend cap, in dollars, when one is set), read
  * from the local statusline cache (NO network call, NO OAuth token; see
  * ../../../quota). The data originates from Claude Code itself, the
  * authorized client, so this stays inside Anthropic's terms.
@@ -18,6 +19,13 @@
  * capture age plainly, and the button briefly spins on click, so the
  * card never reads as broken even when a re-read returns identical
  * numbers.
+ *
+ * Whenever the card cannot show current figures — no capture yet, an
+ * unreadable cache, a capture from before an account switch, or one that
+ * has gone idle — it offers "Check /usage": a Claude Code terminal running
+ * `/usage`, where the authorized client fetches the live numbers itself.
+ * That keeps the extension free of network calls and credentials while
+ * still giving the user a current answer on demand.
  */
 
 import { useState } from "preact/hooks";
@@ -41,8 +49,8 @@ import {
   formatMissCause,
   formatNumber,
   formatPrRef,
-  formatRepo,
   formatReviewState,
+  formatSpend,
   quotaFreshness,
   weeklyPace,
 } from "../../lib";
@@ -91,6 +99,11 @@ export function QuotaView({ api }: QuotaViewProps) {
   // The PR/MR link goes out through the host, never through webview
   // navigation — the CSP forbids the latter outright.
   const openUrl = (url: string): void => api.openUrl(url);
+
+  const checkUsage = (e: Event): void => {
+    e.stopPropagation();
+    api.launchSlash("/usage");
+  };
 
   const install = (e: Event): void => {
     e.stopPropagation();
@@ -154,7 +167,12 @@ export function QuotaView({ api }: QuotaViewProps) {
       </SectionHeader>
       {collapsed ? null : (
         <div class="section-body">
-          <QuotaBody onInstall={install} onRefresh={refresh} onOpenUrl={openUrl} />
+          <QuotaBody
+            onInstall={install}
+            onRefresh={refresh}
+            onCheckUsage={checkUsage}
+            onOpenUrl={openUrl}
+          />
         </div>
       )}
     </section>
@@ -164,10 +182,12 @@ export function QuotaView({ api }: QuotaViewProps) {
 function QuotaBody({
   onInstall,
   onRefresh,
+  onCheckUsage,
   onOpenUrl,
 }: {
   onInstall: (e: Event) => void;
   onRefresh: (e: Event) => void;
+  onCheckUsage: (e: Event) => void;
   onOpenUrl: (url: string) => void;
 }) {
   const status = quotaStatus.value;
@@ -185,7 +205,7 @@ function QuotaBody({
     return status.error.kind === "not-installed" ? (
       <NotInstalled onInstall={onInstall} message={status.error.message} />
     ) : (
-      <QuotaNotice error={status.error} onRetry={onRefresh} />
+      <QuotaNotice error={status.error} onRetry={onRefresh} onCheckUsage={onCheckUsage} />
     );
   }
 
@@ -195,10 +215,12 @@ function QuotaBody({
   // numbers as this one's — a fresh render for the new account clears it.
   const since = quotaAccountSince.value;
   if (since > 0 && Date.parse(status.data.quota.capturedAt) < since) {
-    return <QuotaSwitched onRetry={onRefresh} />;
+    return <QuotaSwitched onRetry={onRefresh} onCheckUsage={onCheckUsage} />;
   }
 
-  return <QuotaSuccessBody data={status.data} onOpenUrl={onOpenUrl} />;
+  return (
+    <QuotaSuccessBody data={status.data} onCheckUsage={onCheckUsage} onOpenUrl={onOpenUrl} />
+  );
 }
 
 /**
@@ -209,7 +231,13 @@ function QuotaBody({
  * Without it the card is blank for exactly as long as the user is most
  * likely to be asking how much room they just switched into.
  */
-function QuotaSwitched({ onRetry }: { onRetry: (e: Event) => void }) {
+function QuotaSwitched({
+  onRetry,
+  onCheckUsage,
+}: {
+  onRetry: (e: Event) => void;
+  onCheckUsage: (e: Event) => void;
+}) {
   const data = accountData.value;
   const active = data?.savedProfiles.find((p) => p.slug === data.activeProfileSlug);
   const remembered = describeProfileQuota(active?.lastQuota ?? null, now.value);
@@ -226,10 +254,30 @@ function QuotaSwitched({ onRetry }: { onRetry: (e: Event) => void }) {
           Open Claude Code with this account to load its quota.
         </div>
       </div>
-      <Button iconName="refresh-cw" onClick={onRetry}>
-        Refresh
-      </Button>
+      <div class="acct-quota-error-actions">
+        <CheckUsageButton onClick={onCheckUsage} />
+        <Button iconName="refresh-cw" onClick={onRetry}>
+          Refresh
+        </Button>
+      </div>
     </div>
+  );
+}
+
+/**
+ * Opens a Claude Code terminal running `/usage`. Secondary on purpose: it
+ * leaves the panel for a terminal, so it sits beside Refresh rather than
+ * replacing it.
+ */
+function CheckUsageButton({ onClick }: { onClick: (e: Event) => void }) {
+  return (
+    <Button
+      iconName="terminal"
+      title="Open Claude Code and run /usage for live figures"
+      onClick={onClick}
+    >
+      Check /usage
+    </Button>
   );
 }
 
@@ -256,25 +304,38 @@ function NotInstalled({
 
 function QuotaSuccessBody({
   data,
+  onCheckUsage,
   onOpenUrl,
 }: {
   data: QuotaSuccess;
+  onCheckUsage: (e: Event) => void;
   onOpenUrl: (url: string) => void;
 }) {
-  const { fiveHour, sevenDay } = data.quota;
-  if (!fiveHour && !sevenDay) {
+  const { fiveHour, sevenDay, spendLimit } = data.quota;
+  // Behind a Claude gateway the spend cap can be the only window reported,
+  // so it alone is enough to show the bars.
+  if (!fiveHour && !sevenDay && !spendLimit) {
     return (
-      <p class="acct-quota-intro-text">
-        No rate-limit data in the last statusline render. Open a Claude Code session, then refresh.
-      </p>
+      <div class="acct-quota-intro">
+        <p class="acct-quota-intro-text">
+          No rate-limit data in the last statusline render. Open a Claude Code session, then
+          refresh.
+        </p>
+        <CheckUsageButton onClick={onCheckUsage} />
+      </div>
     );
   }
+  const stale = quotaFreshness(data.quota.capturedAt, now.value).stale;
   // The capture-age stamp now lives in the section header (left of the
   // status dot) — see QuotaView's freshnessLabel — so the bars body carries
   // just the bars.
   return (
     <div class="acct-quota-bars">
-      {fiveHour ? <QuotaBar label="5-hour window" window={fiveHour} /> : null}
+      {fiveHour ? (
+        <QuotaBar label="5-hour window" window={fiveHour} />
+      ) : sevenDay ? (
+        <PendingFiveHourRow />
+      ) : null}
       {sevenDay ? (
         <QuotaBar
           label="7-day window"
@@ -282,8 +343,122 @@ function QuotaSuccessBody({
           pace={weeklyPace(sevenDay, data.quota.capturedAt)}
         />
       ) : null}
+      {spendLimit ? (
+        <QuotaBar
+          label="Spend limit"
+          window={spendLimit}
+          figure={spendLimit.usd ? formatSpend(spendLimit.usd) : undefined}
+        />
+      ) : null}
+      {/* The spend cap is left out on purpose: claude.ai's free reset
+          applies to the subscription windows, not to a gateway budget. */}
+      <LimitResetRow
+        nearLimit={[fiveHour, sevenDay].some(
+          (w) => !!w && w.utilization >= RESET_HINT_UTILIZATION,
+        )}
+        onOpenUrl={onOpenUrl}
+      />
+      {stale ? <StaleUsageRow onCheckUsage={onCheckUsage} /> : null}
       <PromptCacheRow stats={data.live.promptCache} />
       <BranchFacts live={data.live} onOpenUrl={onOpenUrl} />
+    </div>
+  );
+}
+
+/**
+ * A plan that reports a 7-day window always has a 5-hour one too, so its
+ * absence from a render is not "no such limit": Claude Code only reports a
+ * window once it holds rate-limit data for it, and right after the 5-hour
+ * window rolls over it has none until the next request. Hiding the row made
+ * the limit look gone; saying why keeps the card honest.
+ */
+function PendingFiveHourRow() {
+  return (
+    <div class="acct-quota-row">
+      <div class="acct-quota-row-head">
+        <span class="acct-quota-label">5-hour window</span>
+        <span class="acct-quota-pct">—</span>
+      </div>
+      <div class="acct-quota-sub">
+        <span>Not reported yet · Claude shows it after your next message</span>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * An idle capture keeps its bars — they are still the best local figure —
+ * but says plainly that they may lag, and offers the live check. One
+ * footnote line: a label, a button and a sentence for a single hint read
+ * as a dense block competing with the bars it qualifies.
+ */
+function StaleUsageRow({ onCheckUsage }: { onCheckUsage: (e: Event) => void }) {
+  return (
+    <div class="acct-quota-branch">
+      <div class="acct-quota-branch-line">
+        <span class="acct-quota-branch-note">May lag behind Claude</span>
+        <Button
+          variant="ghost"
+          class="acct-quota-reset-link"
+          title="Open Claude Code and run /usage"
+          ariaLabel="Check live usage with /usage"
+          onClick={onCheckUsage}
+        >
+          Check /usage
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * At or above this share of either window, point at claude.ai's limit
+ * reset. Resets are occasional and cannot be undone, so nudging toward
+ * one while the window still has room would spend it too early.
+ */
+const RESET_HINT_UTILIZATION = 90;
+
+/** Where claude.ai and Claude Desktop offer "Reset for free". */
+const CLAUDE_USAGE_URL = "https://claude.ai/settings/usage";
+
+/**
+ * Eligible plans occasionally receive a free limit reset (5-hour or
+ * weekly), but Anthropic only offers it in claude.ai and Claude Desktop —
+ * not in Claude Code, and not through any documented API
+ * (support.claude.com/en/articles/17007452). Triggering it ourselves
+ * would mean replaying claude.ai's private endpoint with the user's
+ * OAuth token, which the Consumer Terms and Claude Code's credential
+ * policy forbid regardless of whether a click started it. So this is a
+ * plain link: the user presses the button on Anthropic's own page.
+ *
+ * Worded as "may": nothing local tells us whether a reset is on offer.
+ */
+function LimitResetRow({
+  nearLimit,
+  onOpenUrl,
+}: {
+  nearLimit: boolean;
+  onOpenUrl: (url: string) => void;
+}) {
+  if (!nearLimit) return null;
+  return (
+    <div class="acct-quota-branch">
+      <div class="acct-quota-branch-line">
+        <span class="acct-quota-branch-label">Limit reset</span>
+        <Button
+          variant="ghost"
+          class="acct-quota-reset-link"
+          iconName="external-link"
+          title={CLAUDE_USAGE_URL}
+          ariaLabel="Open claude.ai usage settings"
+          onClick={() => onOpenUrl(CLAUDE_USAGE_URL)}
+        >
+          claude.ai usage
+        </Button>
+      </div>
+      <div class="acct-quota-branch-note">
+        Your plan may have a free reset there. Claude Code can't apply one.
+      </div>
     </div>
   );
 }
@@ -357,16 +532,17 @@ function PromptCacheRow({ stats }: { stats: PromptCacheStats | null }) {
 }
 
 /**
- * Where this session is working: repository, worktree, and the open
- * PR / MR on its branch. All three come straight from Claude Code's
- * statusline payload, which resolves them against git and the forge —
- * the PR in particular is something we could not derive ourselves
- * without a network call, and there will never be one here.
+ * Where this session is working: its worktree and the open PR / MR on
+ * its branch. Both come straight from Claude Code's statusline payload,
+ * which resolves them against git and the forge — the PR in particular is
+ * something we could not derive ourselves without a network call, and
+ * there will never be one here. The repository itself is not shown: it is
+ * the open workspace, so naming it under the quota bars only repeated it.
  *
  * Set as a footnote under the bars, in the same register as the
  * prompt-cache row: these are orientation facts, not figures, and must
  * not compete with the utilization they sit beneath. The whole block
- * disappears when the payload carries none of them, which is the common
+ * disappears when the payload carries neither, which is the common
  * case — an ordinary session, no worktree, no open PR.
  */
 function BranchFacts({
@@ -376,16 +552,10 @@ function BranchFacts({
   live: LiveSession;
   onOpenUrl: (url: string) => void;
 }) {
-  const { pr, worktree, repo } = live;
-  if (!pr && !worktree && !repo) return null;
+  const { pr, worktree } = live;
+  if (!pr && !worktree) return null;
   return (
     <div class="acct-quota-branch">
-      {repo ? (
-        <div class="acct-quota-branch-line">
-          <span class="acct-quota-branch-label">Repo</span>
-          <span class="acct-quota-branch-value">{formatRepo(repo)}</span>
-        </div>
-      ) : null}
       {worktree ? <WorktreeLine worktree={worktree} /> : null}
       {pr ? <PrLine pr={pr} onOpenUrl={onOpenUrl} /> : null}
     </div>
@@ -466,7 +636,15 @@ function PrLine({
   );
 }
 
-function QuotaNotice({ error, onRetry }: { error: QuotaError; onRetry: (e: Event) => void }) {
+function QuotaNotice({
+  error,
+  onRetry,
+  onCheckUsage,
+}: {
+  error: QuotaError;
+  onRetry: (e: Event) => void;
+  onCheckUsage: (e: Event) => void;
+}) {
   return (
     <div class="acct-quota-error" role="status">
       <span class="acct-quota-error-icon">
@@ -476,9 +654,12 @@ function QuotaNotice({ error, onRetry }: { error: QuotaError; onRetry: (e: Event
         <div class="acct-quota-error-title">Waiting for Claude Code</div>
         <div class="acct-quota-error-msg">{error.message}</div>
       </div>
-      <Button iconName="refresh-cw" onClick={onRetry}>
-        Refresh
-      </Button>
+      <div class="acct-quota-error-actions">
+        <CheckUsageButton onClick={onCheckUsage} />
+        <Button iconName="refresh-cw" onClick={onRetry}>
+          Refresh
+        </Button>
+      </div>
     </div>
   );
 }

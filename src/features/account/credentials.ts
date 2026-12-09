@@ -15,10 +15,20 @@
  * signed in" for the majority of macOS users. This is GitHub issue #6.
  *
  * Design:
- *   - Source detection cascades file → platform-native (Keychain on
- *     macOS), matching Claude Code's own precedence. File wins when
- *     present so users who manually opt out of Keychain (or who
- *     legitimately have a file from an older CLI) continue to work.
+ *   - Source precedence matches Claude Code's own: on macOS the Keychain
+ *     item wins; elsewhere only the file exists. On macOS the file is a
+ *     fallback, and the two kinds of caller treat it differently:
+ *       - reads for display and identity (`readCredentials`,
+ *         `readCredentialsStatus`) fall back to it when the Keychain has
+ *         no item or is momentarily unreachable (locked, SSH), as the
+ *         CLI's own keychain-then-plaintext read does;
+ *       - reads a write depends on (`readCredentialsForWrite`) fall back
+ *         only when the Keychain has no item. Behind a locked Keychain the
+ *         file may be a stale leftover; persisting it, or writing tokens to
+ *         it, would save or install an account the CLI is not using.
+ *     Claude Code 2.1.287 made the Keychain win over a leftover
+ *     `.credentials.json`; letting the file win here would read a stale
+ *     account and send profile swaps to a file the CLI ignores.
  *   - All shell-outs use `execFileSync` with argv arrays — never a
  *     shell string, never user-controlled paths in `cwd` — so there is
  *     no command-injection surface.
@@ -37,19 +47,22 @@ import * as path from "path";
 import * as os from "os";
 import * as crypto from "crypto";
 import { execFileSync } from "child_process";
-import { CLAUDE_DIR } from "../../core/config";
+import { keychainServiceName } from "../../core/claudeHome";
+import { CLAUDE_ENV, SECURE_STORAGE_DIR } from "../../core/config";
 
 /** Filesystem path Claude CLI writes credentials to (when not using Keychain). */
-export const CREDENTIALS_FILE: string = path.join(CLAUDE_DIR, ".credentials.json");
+export const CREDENTIALS_FILE: string = path.join(SECURE_STORAGE_DIR, ".credentials.json");
 
 /**
- * macOS Keychain item name Claude Code writes to. Stable in current
- * Claude Code releases; v2.0.14 briefly used `Claude Code` (no suffix)
- * and we probe that as a legacy fallback so users who logged in during
- * that window are not stranded.
+ * macOS Keychain item name Claude Code writes to: `Claude Code-credentials`
+ * for the default config dir, with a per-directory hash suffix when
+ * `CLAUDE_CONFIG_DIR` moves it — a fixed name would read, and on account
+ * switch overwrite, the default directory's login instead. v2.0.14 briefly
+ * used `Claude Code` (no `-credentials`) and we probe that as a legacy
+ * fallback so users who logged in during that window are not stranded.
  */
-const KEYCHAIN_SERVICE = "Claude Code-credentials";
-const KEYCHAIN_LEGACY_SERVICE = "Claude Code";
+export const KEYCHAIN_SERVICE = keychainServiceName(CLAUDE_ENV, "-credentials");
+const KEYCHAIN_LEGACY_SERVICE = keychainServiceName(CLAUDE_ENV, "");
 
 /** Absolute path to the macOS `security` CLI. Stable across versions. */
 const SECURITY_BIN = "/usr/bin/security";
@@ -130,12 +143,16 @@ function looksLikeCredentialsBlob(value: unknown): value is CredentialsBlob {
 }
 
 /**
- * Detailed state for a single backend read. Distinguishes the three
+ * Detailed state for a single backend read. Distinguishes the
  * cases callers actually treat differently:
  *   - `ok`        — usable blob present
+ *   - `no-account-token` — a blob is stored but holds no account
+ *                  `accessToken` (signed out, or only `mcpOAuth` left).
+ *                  "Not signed in" for display, but the store is still
+ *                  the live one: a write must target it and merge into
+ *                  `live.raw`, or the MCP connector tokens are lost.
  *   - `missing`   — backend confirmed nothing is stored here
- *                  (file ENOENT, file with no accessToken, Keychain
- *                  exit 44, etc.) Treat as "user is not signed in".
+ *                  (file ENOENT, Keychain exit 44, etc.)
  *   - `transient` — backend exists but its contents are momentarily
  *                  unusable (mid-write truncation, locked Keychain,
  *                  ACL-denied Keychain, …). Retrying after a brief
@@ -143,6 +160,7 @@ function looksLikeCredentialsBlob(value: unknown): value is CredentialsBlob {
  */
 type ReadStatus =
   | { state: "ok"; live: LiveCredentials }
+  | { state: "no-account-token"; live: LiveCredentials }
   | { state: "missing" }
   | { state: "transient" };
 
@@ -169,17 +187,13 @@ function readFromFileStatus(): ReadStatus {
     // Mid-write truncation typically lands here.
     return { state: "transient" };
   }
-  if (!looksLikeCredentialsBlob(blob)) {
-    // Parses, but no usable accessToken — equivalent to "not signed
-    // in" from the caller's perspective. Surfaces the right UI nudge
-    // ("log in") instead of "retry later".
-    return { state: "missing" };
-  }
   return {
-    state: "ok",
+    // Parses, but no usable accessToken: "not signed in", which surfaces
+    // the right UI nudge ("log in") instead of "retry later".
+    state: looksLikeCredentialsBlob(blob) ? "ok" : "no-account-token",
     live: {
       raw,
-      blob,
+      blob: blob as CredentialsBlob,
       source: { kind: "file", locator: CREDENTIALS_FILE },
       hash: hashCredentials(raw),
     },
@@ -263,25 +277,41 @@ function invalidateKeychainCache(): void {
  * "denied" vs "absent"), unlike the file backend where ENOENT is the
  * only failure shape that matters.
  */
-function readFromKeychainDarwinStatus(fresh = false): ReadStatus {
+function readFromKeychainDarwinStatus(): ReadStatus {
   if (process.platform !== "darwin") return { state: "missing" };
-  if (!fresh && keychainCache && Date.now() - keychainCache.readAt < KEYCHAIN_CACHE_TTL_MS) {
+  if (keychainCache && Date.now() - keychainCache.readAt < KEYCHAIN_CACHE_TTL_MS) {
     return keychainCache.status;
   }
-  const status = readFromKeychainDarwinStatusUncached(fresh);
+  const status = readFromKeychainDarwinStatusUncached();
   keychainCache = { status, readAt: Date.now() };
+  if (status.state === "ok") noteKeychainHash(status.live.hash);
   return status;
 }
 
-function readFromKeychainDarwinStatusUncached(requireAuthoritative = false): ReadStatus {
+/**
+ * When this process first saw the current Keychain item. A Keychain item has
+ * no mtime we can read without another `security` spawn, so the moment we
+ * observe a new hash stands in for it. That is never earlier than the real
+ * change, which errs on the side of "changed recently" — the safe direction
+ * for `credentialsChangedAt`'s callers.
+ *
+ * The very first sighting is stamped 0 ("long settled"): its real age is
+ * unknown, and treating every startup as a fresh credentials change would
+ * hold off profile sync and switching for no reason on every window open.
+ */
+let keychainSeen: { hash: string; at: number } | null = null;
+
+function noteKeychainHash(hash: string): void {
+  if (!keychainSeen) keychainSeen = { hash, at: 0 };
+  else if (keychainSeen.hash !== hash) keychainSeen = { hash, at: Date.now() };
+}
+
+function readFromKeychainDarwinStatusUncached(): ReadStatus {
   let sawTransient = false;
   for (const service of [KEYCHAIN_SERVICE, KEYCHAIN_LEGACY_SERVICE]) {
     const r = runSecurityRead(service);
     if (r.status === "absent") continue;
     if (r.status !== "ok") {
-      // A mutation must not replace an unreadable current service using a
-      // readable legacy item as its recovery baseline.
-      if (requireAuthoritative) return { state: "transient" };
       // Locked / denied / unreachable / error — we don't know whether
       // the user is signed in or not. Surface as transient so the
       // diagnostics check can render the precise reason; quota/etc
@@ -291,7 +321,6 @@ function readFromKeychainDarwinStatusUncached(requireAuthoritative = false): Rea
     }
     const raw = r.stdout;
     if (!raw.trim()) {
-      if (requireAuthoritative) return { state: "transient" };
       sawTransient = true;
       continue;
     }
@@ -299,19 +328,16 @@ function readFromKeychainDarwinStatusUncached(requireAuthoritative = false): Rea
     try {
       blob = JSON.parse(raw);
     } catch {
-      if (requireAuthoritative) return { state: "transient" };
       sawTransient = true;
       continue;
     }
-    if (!looksLikeCredentialsBlob(blob)) {
-      // Item exists but has no usable token — treat as not signed in.
-      return { state: "missing" };
-    }
     return {
-      state: "ok",
+      // An item without a usable token is "not signed in" for display,
+      // but it is still the store the CLI reads (see `ReadStatus`).
+      state: looksLikeCredentialsBlob(blob) ? "ok" : "no-account-token",
       live: {
         raw,
-        blob,
+        blob: blob as CredentialsBlob,
         source: { kind: "keychain-darwin", locator: service },
         hash: hashCredentials(raw),
       },
@@ -375,14 +401,13 @@ export function probeKeychainStatus(): KeychainStatus {
 }
 
 /**
- * Read live credentials, picking source by precedence (file → macOS
- * Keychain). Returns null when no source yields a valid blob, which
- * callers treat as "not signed in".
+ * Read live credentials, picking source by precedence (macOS Keychain →
+ * file; see the module header). Returns null when no source yields a
+ * valid blob, which callers treat as "not signed in".
  */
 export function readCredentials(): LiveCredentials | null {
-  const fileRead = readFromFile();
-  if (fileRead) return fileRead;
-  return readFromKeychainDarwin();
+  const status = readCredentialsStatus();
+  return status.state === "ok" ? status.live : null;
 }
 
 /**
@@ -391,22 +416,23 @@ export function readCredentials(): LiveCredentials | null {
  * exist but momentarily unreadable" — they map to distinct UI
  * messages.
  *
- * Precedence: file backend first, Keychain only if the file backend
- * reported "missing" (so a file in transient state doesn't get
- * masked by a Keychain success — file is the authoritative store
- * once it exists, matching Claude CLI behaviour).
+ * For display and identity (see the module header): a usable Keychain
+ * item wins; otherwise the file decides, except that a file that is
+ * merely absent does not hide a Keychain that is momentarily unreadable —
+ * that is "try again", not "not signed in".
  */
-/** Mutation/recovery callers pass fresh after acquiring Claude's locks.
- * This bypasses UI caching and never falls back past an unreadable store. */
-export function readCredentialsStatus(options: { fresh?: boolean } = {}):
+export function readCredentialsStatus():
   | { state: "ok"; live: LiveCredentials }
   | { state: "missing" }
   | { state: "transient" } {
+  const keychainStatus = readFromKeychainDarwinStatus();
+  if (keychainStatus.state === "ok") return keychainStatus;
+  // An item without an account token is what the CLI reads: signed out,
+  // with no fallback to a leftover file.
+  if (keychainStatus.state === "no-account-token") return { state: "missing" };
   const fileStatus = readFromFileStatus();
-  if (fileStatus.state === "ok") return fileStatus;
-  if (fileStatus.state === "transient") return fileStatus;
-  // fileStatus.state === "missing" → consult platform-native store.
-  return readFromKeychainDarwinStatus(options.fresh);
+  if (fileStatus.state === "no-account-token") return { state: "missing" };
+  return fileStatus.state === "missing" ? keychainStatus : fileStatus;
 }
 
 /**
@@ -425,6 +451,47 @@ export function readCredentialsRaceSafe(): LiveCredentials | null {
     if (first.hash === second.hash) return second;
   }
   return null;
+}
+
+/**
+ * When `live` last changed, in ms epoch: the file's mtime, or for the
+ * Keychain the moment this process first observed the item's current bytes
+ * (see `keychainSeen`). Lets callers order a credentials change against a
+ * `~/.claude.json` write — `/login` writes the tokens first and the account
+ * identity second, so tokens newer than the identity may belong to someone
+ * else. When the time cannot be read, returns now: "just changed" makes the
+ * caller wait rather than trust a pairing it cannot verify.
+ */
+export function credentialsChangedAt(live: LiveCredentials): number {
+  if (live.source.kind === "file") {
+    try {
+      return fs.statSync(live.source.locator).mtimeMs;
+    } catch {
+      return Date.now();
+    }
+  }
+  return keychainSeen && keychainSeen.hash === live.hash ? keychainSeen.at : Date.now();
+}
+
+/** Shown when a write is refused because the Keychain cannot be read. */
+export const KEYCHAIN_UNAVAILABLE_MESSAGE =
+  "The macOS Keychain is locked or unavailable — unlock it and try again";
+
+/**
+ * Credentials for a caller about to write: a profile switch, a restore, or
+ * a slot snapshot. Reads past the Keychain cache, whose value can predate a
+ * refresh by up to KEYCHAIN_CACHE_TTL_MS, and reports a momentarily
+ * unreadable Keychain as `keychain-unavailable` instead of falling back to
+ * the file (see the module header). Callers refuse on that state. Unlike
+ * the display reads it also reports `no-account-token`, so a write lands
+ * in the store that holds the blob and merges into it.
+ */
+export function readCredentialsForWrite(): ReadStatus | { state: "keychain-unavailable" } {
+  invalidateKeychainCache();
+  const keychainStatus = readFromKeychainDarwinStatus();
+  if (keychainStatus.state === "transient") return { state: "keychain-unavailable" };
+  if (keychainStatus.state !== "missing") return keychainStatus;
+  return readFromFileStatus();
 }
 
 /** Detected source for the currently-signed-in account, or null. */
@@ -577,40 +644,14 @@ export function deleteCredentials(source: CredentialsSource): boolean {
 
 /**
  * Decide which source a write should target when no explicit source is
- * known (e.g. an outside caller restoring a snapshot into a fresh
- * machine). Mirrors Claude CLI's precedence:
- *   - macOS: write to Keychain when the file is absent (default CLI
- *     install on Mac); write to file when the file exists (user has
- *     opted out, or restored a Linux snapshot).
- *   - Other platforms: file.
+ * known (e.g. restoring a snapshot while signed out). Mirrors Claude
+ * CLI's precedence: the Keychain on macOS — a file written there would
+ * be shadowed by any Keychain item the CLI finds first — and the file
+ * everywhere else.
  */
 export function defaultTargetSource(): CredentialsSource {
   if (process.platform === "darwin") {
-    try {
-      const stat = fs.statSync(CREDENTIALS_FILE);
-      if (stat.size > 0) {
-        return { kind: "file", locator: CREDENTIALS_FILE };
-      }
-    } catch {
-      /* file absent → keychain target */
-    }
     return { kind: "keychain-darwin", locator: KEYCHAIN_SERVICE };
   }
   return { kind: "file", locator: CREDENTIALS_FILE };
 }
-
-/**
- * Internal helpers exposed for tests. Real callers should use the
- * public surface — these escape hatches exist so backend probes can
- * be exercised directly without spinning up a real Keychain.
- */
-export const __internals = {
-  KEYCHAIN_SERVICE,
-  KEYCHAIN_LEGACY_SERVICE,
-  SECURITY_BIN,
-  readFromFile,
-  readFromKeychainDarwin,
-  runSecurityRead,
-  looksLikeCredentialsBlob,
-  invalidateKeychainCache,
-};

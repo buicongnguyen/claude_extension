@@ -6,18 +6,25 @@ import * as fs from "fs";
 import * as path from "path";
 import * as crypto from "crypto";
 import { execFile, execFileSync } from "child_process";
-import type { Session, SessionDetail } from "./types";
+import type { Message, Session, SessionDetail } from "./types";
 import { getSessionFile } from "./parser";
 import { parseSessionDetailAsync } from "./sessionWorkerClient";
-import { deleteSession as deleteSessionState, loadState } from "./state";
+import { INJECTED_TURN_LABELS } from "./turnOrigin";
+import { forgetSessions } from "./state";
+import { deleteSessionFiles } from "./sessionFiles";
+import { clearPendingRename } from "./pendingRenames";
+import { readLiveSessions } from "./liveSessions";
+import { loadRenames } from "./renames";
 import { getCurrentBranch } from "../../extension/git";
 import { createTerminal, runInTerminal, validateGitRef } from "../../extension/terminal";
+import { claudeCli } from "../../extension/claudeCli";
 import {
   resolveWorktree,
   findWorktreeForBranch,
   clearWorktreeCache,
 } from "../../extension/worktrees";
-import { registerEphemeralTerminal } from "../../extension/ephemeralSession";
+import { registerEphemeralTerminal } from "./ephemeralSession";
+import { readCliTitlePolicy, type CliTitlePolicy } from "./cliTitle";
 import { getWorkspace } from "../../extension/workspace";
 import {
   isClaudeCodeExtensionInstalled,
@@ -27,7 +34,7 @@ import {
 } from "../../extension/claudeCodeExtension";
 import { normPath } from "../../core/utils";
 import { CONTINUE_TASK_PROMPT } from "../../core/sessionContinuation";
-import { PROJECTS_DIR } from "../../core/config";
+import { HISTORY_FILE, PROJECTS_DIR } from "../../core/config";
 import { prepareAutoContinue, launchAutoContinue, focusAutoContinueSession } from "./autoContinue";
 import {
   slugifyProjectPath,
@@ -63,9 +70,39 @@ export async function newSession(): Promise<void> {
     await openPromptInExtension("");
     return;
   }
-  const term = createTerminal("Claude");
+  launchNewChatTerminal("Claude");
+}
+
+/**
+ * Open a terminal running a brand-new `claude` session and show it.
+ *
+ * The session id is pinned up front so the tab is linked to the session from
+ * its first moment — View and a sidebar rename reach it before the
+ * transcript exists. `label` names the tab only when the CLI writes no title.
+ * `prompt`, when given, is offered for the user to copy and paste once the
+ * REPL is up — personal fork: input is never typed into a terminal on a
+ * readiness guess, where it could land in the shell instead of Claude.
+ */
+export function launchNewChatTerminal(label: string, prompt?: string): vscode.Terminal {
+  const sessionId = crypto.randomUUID();
+  const name = newSessionTabName(label, readCliTitlePolicy(getWorkspace() || undefined));
+  const term = createTerminal(name, undefined, sessionId);
   term.show();
-  runInTerminal(term, "claude");
+  runInTerminal(term, `${claudeCli()} --session-id ${sessionId}`);
+  if (prompt !== undefined) void offerInputCopy(term, prompt);
+  return term;
+}
+
+/** Let the user copy `input` and paste it into Claude once its prompt shows. */
+async function offerInputCopy(term: vscode.Terminal, input: string): Promise<void> {
+  const choice = await vscode.window.showInformationMessage(
+    "Claude is opening. Once you see its prompt, copy the input and paste it into Claude.",
+    "Copy input",
+  );
+  if (choice === "Copy input") {
+    await vscode.env.clipboard.writeText(input);
+    term.show();
+  }
 }
 
 /**
@@ -74,8 +111,8 @@ export async function newSession(): Promise<void> {
  * settings, skills, agents, hooks, and MCP servers are unchanged —
  * only the persisted transcript is throwaway.
  *
- * Requires a workspace folder: without a project path we cannot scope
- * the snapshot/diff that drives cleanup.
+ * Requires a workspace folder: the transcript lands in that project's
+ * directory, which is where cleanup looks for it.
  */
 export async function newTempSession(onCleaned?: () => void): Promise<void> {
   const ws = getWorkspace();
@@ -88,9 +125,11 @@ export async function newTempSession(onCleaned?: () => void): Promise<void> {
   const term = createTerminal("Claude (temp)", ws);
   // onCleaned reparses + re-pushes the list on close, since the file watcher
   // does not reliably observe cleanup's own unlink + history rewrite.
-  registerEphemeralTerminal(term, ws, onCleaned);
+  const { sessionId } = registerEphemeralTerminal(term, ws, onCleaned);
   term.show();
-  runInTerminal(term, "claude");
+  // Pin the id up front so close-time cleanup deletes exactly this transcript
+  // and never another session that started in the same project meanwhile.
+  runInTerminal(term, `${claudeCli()} --session-id ${sessionId}`);
 }
 
 /**
@@ -137,10 +176,13 @@ export async function continueLastSession(sessions: Session[]): Promise<void> {
   // id8 chain handled by buildTerminalName) so the tab reads like a
   // resume tab. If not, fall back to a neutral "continue" label.
   const cwd = ws;
-  const termName = latest ? buildTerminalName(latest, latest.id) : "continue";
+  const policy = readCliTitlePolicy(cwd || undefined);
+  const termName = latest
+    ? sessionTabName(latest, latest.id, policy)
+    : newSessionTabName("continue", policy);
   const term = createTerminal(termName, cwd || undefined, latest?.id);
   term.show();
-  runInTerminal(term, "claude --continue");
+  runInTerminal(term, `${claudeCli()} --continue`);
 }
 
 /**
@@ -162,64 +204,110 @@ export async function copyMarkdown(sessionId: string, sessions: Session[]): Prom
   if (!detail) {
     return false;
   }
+  // Injected user-role records (task notifications, peer messages, meta
+  // context) are headed by their source, as in the detail view, so the
+  // export never attributes Claude Code's words to "You".
+  const heading = (m: Message): string =>
+    m.injected ? INJECTED_TURN_LABELS[m.injected] : m.role === "user" ? "You" : "Claude";
   const markdown = detail.messages
-    .map((m) => `## ${m.role === "user" ? "You" : "Claude"}\n\n${m.content}`)
+    .map((m) => `## ${heading(m)}\n\n${m.content}`)
     .join("\n\n---\n\n");
   vscode.env.clipboard.writeText(markdown);
   vscode.window.showInformationMessage("Copied as Markdown");
   return true;
 }
 
-/**
- * Show a confirmation dialog for deleting a session.
- * If confirmed, updates state and optionally navigates to the list view.
- *
- * Returns the updated user state if deletion was confirmed, or null if cancelled.
- */
-export async function confirmDeleteSession(
-  sessionId: string,
-  callback?: string,
-): Promise<{ pinned: string[]; deleted: string[]; navigateToList: boolean } | null> {
-  const choice = await vscode.window.showWarningMessage(
-    "Delete this session from the list?",
-    {
-      modal: true,
-      detail: "This will hide the session from your list. Claude's original data won't be modified.",
-    },
-    "Delete",
-  );
+const DELETE = "Delete Permanently";
 
-  if (choice !== "Delete") {
-    return null;
+/**
+ * Permanently delete sessions after the user confirms: their transcripts,
+ * file-edit history and prompt-history rows leave the disk (sessionFiles),
+ * then every trace of them leaves this extension's state. Returns the ids
+ * that were deleted — empty when the user cancelled or nothing could go.
+ *
+ * A running session is never deleted: Claude Code would keep appending to
+ * a transcript it believes still exists. Such sessions are left out, and
+ * named in the confirmation so the user knows why.
+ */
+export async function deleteSessionsPermanently(
+  sessionIds: readonly string[],
+  sessions: readonly Session[],
+): Promise<string[]> {
+  const live = readLiveSessions();
+  const running = sessionIds.filter((id) => live.has(id));
+  const doomed = sessionIds.filter((id) => !live.has(id));
+  const label = (id: string): string => {
+    const name = sessions.find((s) => s.id === id)?.name;
+    return name ? `"${name}"` : id.slice(0, 8);
+  };
+
+  if (doomed.length === 0) {
+    if (running.length > 0) {
+      void vscode.window.showWarningMessage(
+        `${running.length === 1 ? label(running[0]) + " is" : "These sessions are"} still ` +
+          "running. Exit Claude Code in its terminal first, then delete it.",
+      );
+    }
+    return [];
   }
 
-  const state = deleteSessionState(sessionId);
-  return {
-    pinned: state.pinned,
-    deleted: state.deleted,
-    navigateToList: callback === "showList",
-  };
+  const what = doomed.length === 1 ? `session ${label(doomed[0])}` : `${doomed.length} sessions`;
+  const skipped =
+    running.length > 0
+      ? `\n\n${running.length} still running ${running.length === 1 ? "is" : "are"} left alone.`
+      : "";
+  const choice = await vscode.window.showWarningMessage(
+    `Delete ${what} permanently?`,
+    {
+      modal: true,
+      detail:
+        "This removes the conversation from this computer: its transcript, file-edit " +
+        "history and prompt history. Claude Code can't resume it afterwards, and this " +
+        "can't be undone.\n\nTo only hide a session from the list, archive it instead." +
+        skipped,
+    },
+    DELETE,
+  );
+  if (choice !== DELETE) return [];
+
+  const result = deleteSessionFiles(doomed);
+  if (result.deleted.length > 0) {
+    forgetSessions(result.deleted);
+    for (const id of result.deleted) clearPendingRename(id);
+  }
+  if (result.failed.length > 0) {
+    const reasons = result.failed.map((f) => `${label(f.sessionId)}: ${f.error}`).join("; ");
+    void vscode.window.showErrorMessage(`Couldn't delete every session. ${reasons}`);
+  }
+  if (result.historyError) {
+    void vscode.window.showWarningMessage(
+      `The sessions were deleted, but their prompts are still in ${HISTORY_FILE} ` +
+        `(${result.historyError}).`,
+    );
+  }
+  return result.deleted;
 }
 
 /**
  * Prompt the user for a new session name via an input box.
  * Pre-fills with the current name (if any) so editing is fast. Empty submission
- * clears the rename. Returns `null` if the user cancelled, or the trimmed value
- * (possibly empty string) if they confirmed.
+ * drops this extension's rename, so the session shows the name Claude Code has
+ * for it. Returns `null` if the user cancelled, or the value (possibly empty)
+ * if they confirmed.
  */
 export async function promptRenameSession(
   sessionId: string,
   sessions: Session[],
 ): Promise<string | null> {
   const sess = sessions.find((s) => s.id === sessionId);
-  const currentName = loadState().renames[sessionId] ?? sess?.name ?? "";
+  const currentName = loadRenames()[sessionId] ?? sess?.name ?? "";
   const placeholder = sess?.summary
     ? sess.summary.slice(0, 60)
     : `session ${sessionId.slice(0, 8)}`;
 
   const result = await vscode.window.showInputBox({
     title: "Rename session",
-    prompt: "Enter a new name (leave blank to clear the custom name)",
+    prompt: "Enter a new name (leave blank to use Claude Code's own name)",
     value: currentName,
     placeHolder: placeholder,
     validateInput: (value: string) => {
@@ -355,15 +443,19 @@ export async function resumeSession(
   const sess = sessions.find((s) => s.id === sessionId);
   const cwd = sess?.projectPath ?? "";
   const sessBranch = sess?.branch ?? "";
-  const termName = buildTerminalName(sess, sessionId);
+  const termName = sessionTabName(sess, sessionId, readCliTitlePolicy(cwd || undefined));
   const baseCommand = fork
-    ? `claude --resume ${sessionId} --fork-session`
-    : `claude --resume ${sessionId}`;
+    ? `${claudeCli()} --resume ${sessionId} --fork-session`
+    : `${claudeCli()} --resume ${sessionId}`;
   // Fixed ASCII text contains no shell expansions. A CLI argument is submitted
   // after Claude loads the transcript; no readiness timer types into the shell.
   const cmd = submitContinuation ? `${baseCommand} "${CONTINUE_TASK_PROMPT}"` : baseCommand;
   const openTerminal = (directory: string): void => {
-    if (terminalLauncher) { terminalLauncher(termName, directory, sessionId); return; }
+    if (terminalLauncher) {
+      // The auto-continue terminal keeps a fixed name: it is not a tab the CLI titles.
+      terminalLauncher(termName ?? buildTerminalName(sess, sessionId), directory, sessionId);
+      return;
+    }
     const term = createTerminal(termName, directory, sessionId);
     term.show();
     runInTerminal(term, cmd);
@@ -371,7 +463,11 @@ export async function resumeSession(
   const ws = getWorkspace();
   clearWorktreeCache();
   const siblingCheckout = sharesWorkspaceRepo(cwd, ws);
-  const differentProject = Boolean(ws && cwd && normPath(cwd) !== normPath(ws) && !siblingCheckout);
+  // A window with no folder open is no session's project: resuming in place
+  // would leave the user in an empty window, so it opens the project instead.
+  // A sibling checkout of the open repository is resumable in its own cwd.
+  const differentProject =
+    Boolean(cwd && (!ws || normPath(cwd) !== normPath(ws))) && !siblingCheckout;
 
   // Fork always uses the terminal — no extension equivalent. Resolve
   // the target up-front so we know whether a cross-workspace hop needs
@@ -401,7 +497,7 @@ export async function resumeSession(
     return;
   }
 
-  // Same project or no workspace. Worktree-aware from here: a session may have
+  // Same project (or a session with no recorded path). Worktree-aware from here: a session may have
   // run inside a git worktree, in which case that checkout already holds the
   // right branch and resuming there needs no `git checkout`. Clear the cache
   // first so a worktree created/removed since the last resolve is re-detected.
@@ -463,7 +559,10 @@ export async function resumeSession(
           }
           try {
             await new Promise<void>((resolve, reject) => {
-              execFile("git", ["checkout", safe], {
+              // The trailing "--" makes git read `safe` only as a branch. Without
+              // it, a deleted branch that shares a name with a file restored that
+              // file from the index, discarding the user's unsaved edits.
+              execFile("git", ["checkout", safe, "--"], {
                 cwd: cwd || ws || undefined, windowsHide: true, timeout: 10000,
               }, (error) => error ? reject(error) : resolve());
             });
@@ -643,8 +742,8 @@ export async function createWorktreeForSession(
   }
 
   const wtPath = sess.projectPath;
-  const termName = buildTerminalName(sess, sessionId);
-  const cmd = `claude --resume ${sessionId}`;
+  const termName = sessionTabName(sess, sessionId, readCliTitlePolicy(wtPath || undefined));
+  const cmd = `${claudeCli()} --resume ${sessionId}`;
 
   // Worktree still on disk → nothing to recreate, just resume in it.
   if (wtPath && fs.existsSync(wtPath)) {
@@ -727,13 +826,44 @@ export async function createWorktreeForSession(
 const MAX_TERMINAL_NAME_LENGTH = 24;
 
 /**
+ * The name to open a session's terminal with, or undefined to leave the tab
+ * unnamed so it follows the title `claude` writes — see createTerminal.
+ *
+ * Unnamed only when that title will be the name the sidebar shows: the CLI
+ * writes a title, and the session's name is the custom title or `ai-title`
+ * the CLI itself puts there. An extension rename or a transcript `/rename` is
+ * not known to the CLI, and a summary or slug is not in its title, so those
+ * keep a fixed name.
+ */
+export function sessionTabName(
+  sess: Session | undefined,
+  sessionId: string,
+  policy: CliTitlePolicy,
+): string | undefined {
+  const followsCli =
+    policy.writesTitle &&
+    (sess?.nameSource === "ai-title" ||
+      (sess?.nameSource === "custom-title" && policy.fromRename));
+  return followsCli ? undefined : buildTerminalName(sess, sessionId);
+}
+
+/**
+ * The name for a session that has none yet: unnamed, so the tab picks up the
+ * title the CLI generates — unless the CLI writes no title, where an unnamed
+ * tab would show the process name instead.
+ */
+export function newSessionTabName(label: string, policy: CliTitlePolicy): string | undefined {
+  return policy.writesTitle ? undefined : label;
+}
+
+/**
  * Build a human-friendly terminal name for a session.
  * Uses the user's rename if set, otherwise a short session-id label.
  * Truncated to MAX_TERMINAL_NAME_LENGTH with an ellipsis. We deliberately
  * avoid the first prompt — it's almost always too long for a terminal tab
  * and unhelpful when truncated.
  */
-function buildTerminalName(sess: Session | undefined, sessionId: string): string {
+export function buildTerminalName(sess: Session | undefined, sessionId: string): string {
   // `||`, not `??`: Session.name is `string` and is the empty string for a
   // session nobody (and no parser fallback) ever named. `??` let that empty
   // string through, and `createTerminal({ name: "" })` is treated by VS Code
@@ -1084,7 +1214,7 @@ export async function importSessionFile(
   // 7. Launch
   const term = createTerminal(`imported ${newId.slice(0, 8)}`, target.path, newId);
   term.show();
-  runInTerminal(term, `claude --resume ${newId}`);
+  runInTerminal(term, `${claudeCli()} --resume ${newId}`);
 
   // Tell the view provider to re-scan so the imported session shows up
   // in the list (it lives under target.path's slug, not necessarily the
@@ -1110,7 +1240,7 @@ export async function importSessionFile(
  *
  * Every imported session is written with a fresh UUID (both filename and
  * internal `sessionId`), so an import can never collide with — or overwrite —
- * an existing session, and pinned/deleted state keyed by id stays intact.
+ * an existing session, and pinned/archived state keyed by id stays intact.
  * Unlike single import this does not auto-resume: one terminal per session
  * does not scale, so the user resumes individually from the refreshed list.
  */

@@ -5,17 +5,28 @@
  * addMcpServer / updateMcpServer. Fields adapt to the chosen transport:
  * stdio shows command + args, url transports (http/sse/ws) show a URL.
  * env and headers are entered as `KEY=value` lines and parsed on save.
+ *
+ * Add mode can start from a catalog preset: the fields arrive filled, stay
+ * editable, and nothing is written until Add. A preset may carry a note on
+ * what the server needs.
  */
 import { useState } from "preact/hooks";
 import { BackButton, Button, Dropdown, TextArea, TextField } from "../../../../../webview/shared/ui";
 import type { McpServerInput } from "../../../../../shared/protocol/messages";
 import type { McpServer } from "../../../types";
+import type { McpFormPreset } from "../../lib";
 
 export interface McpFormProps {
   /** The server being edited, or null to add a new one. */
   server: McpServer | null;
-  /** Existing servers (name + scope) for duplicate-name validation. */
-  existing?: Array<{ name: string; scope: string }>;
+  /** Starting values in add mode (ignored when editing). */
+  preset?: McpFormPreset;
+  /**
+   * Existing servers for duplicate-name validation. A project server with an
+   * `ancestorFile` is not a duplicate of a new workspace entry: the nearer
+   * file wins, so adding one overrides it here.
+   */
+  existing?: Array<{ name: string; scope: string; ancestorFile?: string }>;
   onClose: () => void;
   onSubmit: (originalName: string | null, input: McpServerInput) => void;
 }
@@ -58,16 +69,22 @@ function urlValidForTransport(url: string, transport: string): boolean {
   return transport === "ws" ? /^wss?:\/\/.+/i.test(u) : /^https?:\/\/.+/i.test(u);
 }
 
-export function McpForm({ server, existing = [], onClose, onSubmit }: McpFormProps) {
+export function McpForm({ server, preset, existing = [], onClose, onSubmit }: McpFormProps) {
   const isEdit = server !== null;
-  const [name, setName] = useState(server?.name ?? "");
-  const [transport, setTransport] = useState(server?.type ?? "stdio");
-  const [command, setCommand] = useState(server?.command ?? "");
-  const [args, setArgs] = useState((server?.args ?? []).join(" "));
-  const [url, setUrl] = useState(server?.url ?? "");
-  const [env, setEnv] = useState(recordToLines(server?.env));
-  const [headers, setHeaders] = useState(recordToLines(server?.headers));
-  const [scope, setScope] = useState(server?.scope === "global" ? "global" : "project");
+  const start = isEdit ? null : (preset?.input ?? null);
+  const note = isEdit ? null : (preset?.note ?? null);
+  const [name, setName] = useState(server?.name ?? start?.name ?? "");
+  const [transport, setTransport] = useState(
+    server?.type ?? (start?.transport as McpServer["type"] | undefined) ?? "stdio",
+  );
+  const [command, setCommand] = useState(server?.command ?? start?.command ?? "");
+  const [args, setArgs] = useState((server?.args ?? start?.args ?? []).join(" "));
+  const [url, setUrl] = useState(server?.url ?? start?.url ?? "");
+  const [env, setEnv] = useState(recordToLines(server?.env ?? start?.env));
+  const [headers, setHeaders] = useState(recordToLines(server?.headers ?? start?.headers));
+  // A new server defaults to local, `claude mcp add`'s own default: private
+  // to this user and this project, with nothing committed to the repo.
+  const [scope, setScope] = useState("local");
 
   const isStdio = transport === "stdio";
   const trimmedName = name.trim();
@@ -75,12 +92,15 @@ export function McpForm({ server, existing = [], onClose, onSubmit }: McpFormPro
 
   // ── Validation ──
   const nameFormatValid = MCP_NAME_RE.test(trimmedName);
-  const nameDup = existing.some(
+  const sameName = existing.filter(
     (e) =>
       e.scope === targetScope &&
       e.name === trimmedName &&
       !(isEdit && e.name === (server as McpServer).name && e.scope === (server as McpServer).scope),
   );
+  const overrides = isEdit ? undefined : sameName.find((e) => e.ancestorFile)?.ancestorFile;
+  // A rename keeps the server in its own file, so any same-named entry clashes.
+  const nameDup = sameName.some((e) => isEdit || !e.ancestorFile);
   const urlValid = urlValidForTransport(url, transport);
   const connValid = isStdio ? command.trim().length > 0 : urlValid;
   const envParsed = parseKeyVals(env);
@@ -111,6 +131,12 @@ export function McpForm({ server, existing = [], onClose, onSubmit }: McpFormPro
     <div class="panel">
       <BackButton onClick={onClose} />
       <div class="mcp-form-title">{isEdit ? "Edit MCP server" : "Add MCP server"}</div>
+      {isEdit && server.ancestorFile ? (
+        <div class="mcp-form-hint">
+          Saving rewrites {server.ancestorFile}, outside this workspace — the change applies to every
+          project beneath it.
+        </div>
+      ) : null}
       <div class="mcp-form">
         <label class="mcp-form-field">
           <span class="mcp-form-label">Name</span>
@@ -123,10 +149,14 @@ export function McpForm({ server, existing = [], onClose, onSubmit }: McpFormPro
             <span class="mcp-form-hint mcp-form-hint-error">
               A server named "{trimmedName}" already exists in {targetScope} scope.
             </span>
+          ) : overrides ? (
+            <span class="mcp-form-hint">
+              Overrides the "{trimmedName}" declared in {overrides} for this workspace.
+            </span>
           ) : null}
         </label>
 
-        {!isEdit ? (
+        {isEdit ? null : (
           <label class="mcp-form-field">
             <span class="mcp-form-label">Scope</span>
             <Dropdown
@@ -134,12 +164,13 @@ export function McpForm({ server, existing = [], onClose, onSubmit }: McpFormPro
               onChange={setScope}
               ariaLabel="Server scope"
               options={[
-                { value: "project", label: "Project (.mcp.json)" },
+                { value: "local", label: "Local (this project, just you)" },
+                { value: "project", label: "Project (.mcp.json, shared)" },
                 { value: "global", label: "Global (~/.claude.json)" },
               ]}
             />
           </label>
-        ) : null}
+        )}
 
         <label class="mcp-form-field">
           <span class="mcp-form-label">Transport</span>
@@ -232,6 +263,8 @@ export function McpForm({ server, existing = [], onClose, onSubmit }: McpFormPro
             ) : null}
           </label>
         ) : null}
+
+        {note ? <p class="mcp-form-note">{note}</p> : null}
 
         <div class="mcp-form-actions">
           <Button variant="primary" iconName="check" disabled={!canSave} onClick={submit}>

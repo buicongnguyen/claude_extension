@@ -6,7 +6,9 @@ import * as vscode from "vscode";
 const { HOME } = vi.hoisted(() => {
   const _path = require("path") as typeof import("path");
   const _os = require("os") as typeof import("os");
-  return { HOME: _path.join(_os.tmpdir(), ".claude-test-mcp-handlers") };
+  // Per-process: two checkouts running this suite at once would otherwise
+  // share (and wipe) one fake home, and one run's lock dir would block the other.
+  return { HOME: _path.join(_os.tmpdir(), `.claude-test-mcp-handlers-${process.pid}`) };
 });
 
 vi.mock("os", async () => {
@@ -15,6 +17,7 @@ vi.mock("os", async () => {
 });
 
 import { handleMcpMessage, type McpHostContext } from "../messageHandlers";
+import { claudeProjectKey } from "../projectKey";
 import type { McpServer } from "../types";
 
 function writeJson(filePath: string, value: unknown): void {
@@ -123,6 +126,28 @@ describe("openMcpConfig", () => {
     expect(open).toHaveBeenCalledWith(path.join(HOME, ".claude.json"));
   });
 
+  it("opens ~/.claude.json for a local server, where its project entry lives", async () => {
+    const open = vi.fn().mockResolvedValue({});
+    (vscode.workspace as unknown as { openTextDocument: unknown }).openTextDocument = open;
+    (vscode.window as unknown as { showTextDocument: unknown }).showTextDocument = vi.fn();
+    const { ctx } = harness(path.join(HOME, "ws"));
+    await handleMcpMessage({ type: "openMcpConfig", scope: "local", name: "srv" }, ctx);
+    expect(open).toHaveBeenCalledWith(path.join(HOME, ".claude.json"));
+  });
+
+  it("opens the ancestor .mcp.json that declares a project server", async () => {
+    const ws = path.join(HOME, "repo", "sub");
+    const holder = path.join(HOME, "repo", ".mcp.json");
+    fs.mkdirSync(ws, { recursive: true });
+    writeJson(holder, { mcpServers: { up: { command: "u" } } });
+    const open = vi.fn().mockResolvedValue({});
+    (vscode.workspace as unknown as { openTextDocument: unknown }).openTextDocument = open;
+    (vscode.window as unknown as { showTextDocument: unknown }).showTextDocument = vi.fn();
+    const { ctx } = harness(ws);
+    await handleMcpMessage({ type: "openMcpConfig", scope: "project", name: "up" }, ctx);
+    expect(open).toHaveBeenCalledWith(fs.realpathSync(holder));
+  });
+
   it("errors when project scope has no workspace", async () => {
     const err = vi.spyOn(vscode.window, "showErrorMessage");
     const { ctx } = harness(undefined);
@@ -161,24 +186,59 @@ describe("toggleMcpServer", () => {
     expect(posted.at(-1)).toMatchObject({ type: "mcpServers" });
   });
 
-  it("rejects global scope — Claude Code can't disable user-scope servers", async () => {
-    const err = vi.spyOn(vscode.window, "showErrorMessage");
-    const { ctx } = harness(path.join(HOME, "ws"));
+  it("disables a user server for this project the way /mcp does, then re-pushes", async () => {
+    const ws = path.join(HOME, "ws");
+    fs.mkdirSync(ws, { recursive: true });
+    writeJson(path.join(HOME, ".claude.json"), { mcpServers: { g: { command: "node" } } });
+    const { ctx, posted } = harness(ws);
     await handleMcpMessage(
       { type: "toggleMcpServer", name: "g", scope: "global", disabled: true },
       ctx,
     );
-    expect(err).toHaveBeenCalled();
+    const config = JSON.parse(fs.readFileSync(path.join(HOME, ".claude.json"), "utf-8"));
+    expect(config.projects[claudeProjectKey(ws)].disabledMcpServers).toEqual(["g"]);
+    // The server itself is untouched — the switch is per project.
+    expect(config.mcpServers.g).toEqual({ command: "node" });
+    const pushed = posted.at(-1) as { data: { servers: McpServer[] } };
+    expect(pushed.data.servers.find((s) => s.name === "g")?.disabled).toBe(true);
   });
 
-  it("rejects plugin scope", async () => {
+  it("records a plugin server under the CLI's plugin:<plugin>:<server> key", async () => {
+    const ws = path.join(HOME, "ws");
+    fs.mkdirSync(ws, { recursive: true });
+    const { ctx } = harness(ws);
+    await handleMcpMessage(
+      { type: "toggleMcpServer", name: "figma", scope: "plugin", disabled: true, pluginName: "design@mkt" },
+      ctx,
+    );
+    const config = JSON.parse(fs.readFileSync(path.join(HOME, ".claude.json"), "utf-8"));
+    expect(config.projects[claudeProjectKey(ws)].disabledMcpServers).toEqual(["plugin:design:figma"]);
+  });
+
+  it("refuses to toggle a server only the legacy ~/.claude/mcp.json declares", async () => {
+    const ws = path.join(HOME, "ws");
+    fs.mkdirSync(ws, { recursive: true });
+    writeJson(path.join(HOME, ".claude", "mcp.json"), { mcpServers: { old: { command: "o" } } });
     const err = vi.spyOn(vscode.window, "showErrorMessage");
-    const { ctx } = harness(path.join(HOME, "ws"));
+    const { ctx } = harness(ws);
+    await handleMcpMessage(
+      { type: "toggleMcpServer", name: "old", scope: "global", disabled: true },
+      ctx,
+    );
+    expect(err).toHaveBeenCalledWith(expect.stringContaining("does not read"));
+    expect(fs.existsSync(path.join(HOME, ".claude.json"))).toBe(false);
+  });
+
+  it("rejects a plugin toggle that does not name its plugin", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { ctx, posted } = harness(path.join(HOME, "ws"));
     await handleMcpMessage(
       { type: "toggleMcpServer", name: "p", scope: "plugin", disabled: true },
       ctx,
     );
     expect(err).toHaveBeenCalled();
+    expect(fs.existsSync(path.join(HOME, ".claude.json"))).toBe(false);
+    expect(posted).toHaveLength(0);
   });
 
   it("errors when there is no workspace open", async () => {
@@ -189,6 +249,25 @@ describe("toggleMcpServer", () => {
       ctx,
     );
     expect(err).toHaveBeenCalledWith("No workspace folder open");
+  });
+
+  it("names the file and the reason when settings.local.json is refused", async () => {
+    const ws = path.join(HOME, "ws");
+    writeJson(path.join(ws, ".mcp.json"), { mcpServers: { local: { command: "node" } } });
+    const localSettings = path.join(ws, ".claude", "settings.local.json");
+    fs.mkdirSync(path.dirname(localSettings), { recursive: true });
+    fs.writeFileSync(localSettings, "{ ,");
+    const err = vi.spyOn(vscode.window, "showErrorMessage");
+    const { ctx, posted } = harness(ws);
+    await handleMcpMessage(
+      { type: "toggleMcpServer", name: "local", scope: "project", disabled: true },
+      ctx,
+    );
+    expect(err).toHaveBeenCalledWith(
+      `Failed to disable local: ${localSettings} isn't valid JSON, so it was left untouched. Fix or remove it, then try again.`,
+    );
+    // The list is re-read anyway, so the switch shows what is on disk.
+    expect(posted).toEqual([expect.objectContaining({ type: "mcpServers" })]);
   });
 });
 
@@ -217,6 +296,39 @@ describe("deleteMcpServer", () => {
     const written = JSON.parse(fs.readFileSync(path.join(ws, ".mcp.json"), "utf-8"));
     expect(written.mcpServers.local).toBeDefined();
     expect(posted).toHaveLength(0);
+  });
+
+  it("surfaces the parser's reason when the delete is refused", async () => {
+    const ws = path.join(HOME, "ws");
+    fs.mkdirSync(ws, { recursive: true });
+    fs.writeFileSync(path.join(ws, ".mcp.json"), "{ ,");
+    vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Delete" as never);
+    const err = vi.spyOn(vscode.window, "showErrorMessage");
+    const { ctx, posted } = harness(ws);
+    await handleMcpMessage({ type: "deleteMcpServer", name: "local", scope: "project" }, ctx);
+    expect(err).toHaveBeenCalledWith(expect.stringContaining("isn't valid JSON"));
+    expect(posted).toHaveLength(0);
+  });
+
+  it("deletes a local server from this project's ~/.claude.json entry", async () => {
+    const ws = path.join(HOME, "ws");
+    fs.mkdirSync(ws, { recursive: true });
+    const key = claudeProjectKey(ws);
+    writeJson(path.join(HOME, ".claude.json"), {
+      projects: { [key]: { mcpServers: { loc: { command: "node" }, keep: { command: "x" } } } },
+    });
+    const confirm = vi
+      .spyOn(vscode.window, "showWarningMessage")
+      .mockResolvedValue("Delete" as never);
+    const { ctx } = harness(ws);
+    await handleMcpMessage({ type: "deleteMcpServer", name: "loc", scope: "local" }, ctx);
+    expect(confirm).toHaveBeenCalledWith(
+      `Delete MCP server "loc"?`,
+      expect.objectContaining({ detail: expect.stringContaining("this project's entry in") }),
+      "Delete",
+    );
+    const config = JSON.parse(fs.readFileSync(path.join(HOME, ".claude.json"), "utf-8"));
+    expect(config.projects[key].mcpServers).toEqual({ keep: { command: "x" } });
   });
 
   it("refuses plugin scope", async () => {
@@ -265,6 +377,63 @@ describe("addMcpServer / updateMcpServer", () => {
     );
     const written = JSON.parse(fs.readFileSync(path.join(ws, ".mcp.json"), "utf-8"));
     expect(written.mcpServers.api.command).toBe("new");
+  });
+});
+
+describe("project servers in an ancestor .mcp.json", () => {
+  const ws = path.join(HOME, "repo", "sub");
+  const shared = path.join(HOME, "repo", ".mcp.json");
+  const input = { name: "up", scope: "project", transport: "stdio", command: "new", env: {}, headers: {} };
+
+  beforeEach(() => {
+    fs.mkdirSync(ws, { recursive: true });
+    writeJson(shared, { mcpServers: { up: { command: "u" } } });
+  });
+
+  it("tells the user a workspace add overrides the shared server", async () => {
+    const info = vi.spyOn(vscode.window, "showInformationMessage");
+    const { ctx } = harness(ws);
+    await handleMcpMessage({ type: "addMcpServer", server: input }, ctx);
+    expect(info).toHaveBeenCalledWith(expect.stringContaining(fs.realpathSync(shared)));
+    expect(JSON.parse(fs.readFileSync(path.join(ws, ".mcp.json"), "utf-8")).mcpServers.up).toEqual({
+      command: "new",
+    });
+  });
+
+  it("asks before editing the shared file, and leaves it alone on cancel", async () => {
+    const confirm = vi
+      .spyOn(vscode.window, "showWarningMessage")
+      .mockResolvedValue(undefined as never);
+    const { ctx, posted } = harness(ws);
+    await handleMcpMessage({ type: "updateMcpServer", originalName: "up", server: input }, ctx);
+    expect(confirm).toHaveBeenCalledWith(
+      expect.stringContaining("shared .mcp.json"),
+      expect.objectContaining({ modal: true, detail: expect.stringContaining(fs.realpathSync(shared)) }),
+      "Save",
+    );
+    expect(JSON.parse(fs.readFileSync(shared, "utf-8")).mcpServers.up).toEqual({ command: "u" });
+    expect(posted).toHaveLength(0);
+  });
+
+  it("writes the shared file once the user confirms", async () => {
+    vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Save" as never);
+    const { ctx } = harness(ws);
+    await handleMcpMessage({ type: "updateMcpServer", originalName: "up", server: input }, ctx);
+    expect(JSON.parse(fs.readFileSync(shared, "utf-8")).mcpServers.up).toEqual({ command: "new" });
+  });
+
+  it("edits a workspace server without asking", async () => {
+    writeJson(path.join(ws, ".mcp.json"), { mcpServers: { mine: { command: "m" } } });
+    const confirm = vi.spyOn(vscode.window, "showWarningMessage");
+    const { ctx } = harness(ws);
+    await handleMcpMessage(
+      { type: "updateMcpServer", originalName: "mine", server: { ...input, name: "mine" } },
+      ctx,
+    );
+    expect(confirm).not.toHaveBeenCalled();
+    expect(JSON.parse(fs.readFileSync(path.join(ws, ".mcp.json"), "utf-8")).mcpServers.mine).toEqual({
+      command: "new",
+    });
   });
 });
 

@@ -1,5 +1,6 @@
 /** Match SessionStart process ancestry to terminals, with separate CLI liveness. */
 import * as fs from "fs";
+import * as path from "path";
 import * as vscode from "vscode";
 import { SESSION_ACTIVE_FILE } from "../../core/config";
 import { getProcessStartTimesAsync } from "./procTime";
@@ -22,6 +23,14 @@ function isProcessAlive(pid: number): boolean {
   if (!validPid(pid)) return false;
   try { process.kill(pid, 0); return true; }
   catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
+}
+
+/** The active-session registry as a pattern VS Code watches outside the workspace. */
+export function activeFilePattern(): vscode.RelativePattern {
+  return new vscode.RelativePattern(
+    vscode.Uri.file(path.dirname(SESSION_ACTIVE_FILE)),
+    path.basename(SESSION_ACTIVE_FILE),
+  );
 }
 
 /** Legacy entries lack a Claude PID and cannot prove their shell hosts Claude. */
@@ -144,7 +153,10 @@ export function startActiveSessionWatcher(registry: TerminalRegistry): vscode.Di
     })();
   };
   schedule();
-  const fileWatcher = vscode.workspace.createFileSystemWatcher(SESSION_ACTIVE_FILE);
+  // A plain string is a glob matched only inside the open workspace (and an
+  // absolute Windows path is not even a valid glob), so the registry under
+  // ~/.claude never fired and only the poll kept bindings current (S4).
+  const fileWatcher = vscode.workspace.createFileSystemWatcher(activeFilePattern());
   fileWatcher.onDidCreate(schedule); fileWatcher.onDidChange(schedule); fileWatcher.onDidDelete(schedule);
   const terminalOpen = vscode.window.onDidOpenTerminal(schedule);
   const timer = setInterval(schedule, POLL_INTERVAL_MS);

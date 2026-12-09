@@ -87,7 +87,6 @@ describe("parseMessage — webview to host", () => {
     roundTrip({
       type: "userState",
       pinned: ["a"],
-      deleted: ["b"],
       renames: { c: "name" },
       archived: ["d"],
     });
@@ -134,6 +133,20 @@ describe("parseMessage — webview to host", () => {
       original: { id: "h" },
       next: { matcher: "*", command: "echo" },
     });
+  });
+
+  it("accepts plugin install requests at the CLI's three scopes only", () => {
+    for (const scope of ["user", "project", "local"]) {
+      expect(() =>
+        parseMessage({ type: "installPlugin", id: "caveman@caveman", scope }),
+      ).not.toThrow();
+    }
+    expect(() => parseMessage({ type: "installPlugin", id: "caveman@caveman", scope: "managed" })).toThrow();
+    expect(() => parseMessage({ type: "installPlugin", scope: "user" })).toThrow();
+  });
+
+  it("accepts the host's welcome-tour request", () => {
+    expect(() => parseMessage({ type: "showIntro" })).not.toThrow();
   });
 
   it("accepts mcp messages", () => {
@@ -227,7 +240,6 @@ describe("parseMessage — host to webview", () => {
     roundTrip({
       type: "userState",
       pinned: ["a"],
-      deleted: [],
       renames: { a: "Foo" },
     });
     roundTrip({ type: "navigateList" });
@@ -236,8 +248,6 @@ describe("parseMessage — host to webview", () => {
     roundTrip({ type: "fullTextResults", query: "q", ids: ["a", "b"] });
     roundTrip({ type: "searchIndexReady" });
     roundTrip({ type: "error", message: "boom" });
-    roundTrip({ type: "reloadComplete" });
-    roundTrip({ type: "projects", data: ["/a", "/b"] });
     roundTrip({ type: "accountData", data: { email: "a@b" } });
     roundTrip({ type: "commands", data: [] });
     roundTrip({ type: "hooks", data: [] });

@@ -20,6 +20,7 @@ vi.mock("fs", () => {
   };
   const enoent = (): never => fail("ENOENT");
   return {
+    existsSync: (p: string): boolean => p in vfs.files,
     readFileSync: (p: string): string => vfs.files[p] ?? enoent(),
     lstatSync: (p: string): { isFile: () => boolean; mode: number } => {
       if (!Object.hasOwn(vfs.files, p)) enoent();

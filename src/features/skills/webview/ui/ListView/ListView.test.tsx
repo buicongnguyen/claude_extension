@@ -3,10 +3,9 @@ import { h } from "preact";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/preact";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setVscodeApi } from "../../../../../webview/shared/hooks";
+import { claudeCodeInstalled, marketplaceSkillsUrl } from "../../../../../webview/shared/model";
 import { makeSkill } from "../../__tests__/fixtures";
 import {
-  claudeCodeInstalled,
-  marketplaceSkillsUrl,
   scopeFilter,
   searchQuery,
   selectedSkill,
@@ -60,6 +59,16 @@ describe("ListView", () => {
     skills.value = [makeSkill({ id: "x", scope: "plugin", pluginName: "cm" })];
     render(h(ListView, {}));
     expect(screen.getByTitle("Plugin: 1")).toBeTruthy();
+  });
+
+  it("renders a claude.ai filter only when synced skills exist", () => {
+    skills.value = [makeSkill({ id: "g", scope: "global" })];
+    render(h(ListView, {}));
+    expect(screen.queryByTitle(/^claude\.ai:/)).toBeNull();
+    cleanup();
+    skills.value = [makeSkill({ id: "claude.ai:docs", name: "docs", scope: "claude.ai" })];
+    render(h(ListView, {}));
+    expect(screen.getByTitle("claude.ai: 1")).toBeTruthy();
   });
 
   it("clicking a scope tab updates the filter signal", () => {

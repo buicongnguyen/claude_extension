@@ -17,25 +17,26 @@ import * as vscode from "vscode";
 import {
   groupSessions,
   getStats,
-  getUniqueProjects,
-  searchSessions,
-  filterSessions,
 } from "./parser";
-import { parseSessionsAsync, parseSessionDetailAsync, searchContentAsync as searchContent, getWorkerParseWarning as getLastParseWarning } from "./sessionWorkerClient";
+import { parseSessionsAsync, parseSessionDetailAsync, reparseSessionsBatchAsync, searchContentAsync as searchContent, getWorkerParseWarning as getLastParseWarning } from "./sessionWorkerClient";
 import { getSessionFile } from "./metaParser";
 import {
   loadState,
   pinSession,
   unpinSession,
-  deleteSession,
-  renameSession,
   pinSessions as bulkPinState,
   unpinSessions as bulkUnpinState,
-  deleteSessions as bulkDeleteState,
   archiveSession,
   unarchiveSession,
   archiveSessions,
+  setSessionsFolder,
+  createFolder,
+  renameFolder,
+  removeFolder,
 } from "./state";
+import { pickFolder, promptFolderName } from "./folderPrompts";
+import { applyRename, loadRenames } from "./renames";
+import { chooseRenameTarget } from "./sessionRenamePolicy";
 import {
   openProject,
   newSession,
@@ -43,7 +44,7 @@ import {
   continueLastSession,
   copyResumeCommand,
   copyMarkdown,
-  confirmDeleteSession,
+  deleteSessionsPermanently,
   promptRenameSession,
   resumeSession,
   resumeAfterAccountSwitch,
@@ -55,6 +56,8 @@ import {
   importSessionFile,
   importMultipleSessionFiles,
   resolveClaudeTarget,
+  launchNewChatTerminal,
+  buildTerminalName,
 } from "./commands";
 import { postWorktrees } from "./worktreeEnrichment";
 import {
@@ -64,7 +67,7 @@ import {
   isExtensionEntrypoint,
 } from "../../extension/claudeCodeExtension";
 import { launchClaudeWithInput, createTerminal, runInTerminal } from "../../extension/terminal";
-import { getTempSessionIds, promoteTempSession } from "../../extension/ephemeralSession";
+import { getTempSessionIds, promoteTempSession } from "./ephemeralSession";
 import { handlePromptsMessage, type PromptsHostContext } from "../prompts";
 import { handleMemoryMessage, type MemoryHostContext } from "../memory";
 import { handlePluginsMessage, type PluginsHostContext } from "../plugins";
@@ -224,8 +227,7 @@ function makeCommandsHost(ctx: HostContext): CommandsHost {
       void vscode.env.openExternal(vscode.Uri.parse(url));
     },
     launchChat: async (prompt) => {
-      const term = createTerminal("ask");
-      void launchClaudeWithInput(term, prompt);
+      launchNewChatTerminal("ask", prompt);
     },
     workspacePath: getWorkspace() || undefined,
   };
@@ -297,6 +299,11 @@ function makePluginsHost(ctx: HostContext): PluginsHostContext {
     // "managed" — the admin policy file is never ours to write, and the
     // feature's own `writableScope()` already resolves it to null.
     writeSettingsValue,
+    runShellCommand: (label, command, cwd) => {
+      const term = createTerminal(label, cwd);
+      term.show();
+      runInTerminal(term, command);
+    },
   };
 }
 
@@ -333,7 +340,7 @@ function makeAgentHost(ctx: HostContext): AgentHostContext {
  * / promotion — so the row set never depends on a watcher event landing.
  */
 async function reparseAndPushSessions(ctx: HostContext): Promise<void> {
-  ctx.setSessions(await parseSessionsAsync(loadState().renames));
+  ctx.setSessions(await parseSessionsAsync(loadRenames()));
   const wv = ctx.getWebview();
   if (!wv) return;
   ctx.postWorkspacePath();
@@ -343,7 +350,6 @@ async function reparseAndPushSessions(ctx: HostContext): Promise<void> {
     stats: getStats(ctx.getSessions()),
   });
   postWorktrees(wv, ctx.getSessions());
-  wv.postMessage({ type: "projects", data: getUniqueProjects(ctx.getSessions()) });
   wv.postMessage({ type: "tempSessions", ids: getTempSessionIds() });
   ctx.buildSearchIndex();
 }
@@ -361,18 +367,25 @@ async function handleSessionMessage(
 
   switch (msg.type) {
     case "markDemoSeen": {
+      ctx.clearIntroRequest();
       await ctx.globalState?.update(DEMO_SEEN_KEY, true);
       break;
     }
 
     case "ready": {
-      ctx.setSessions(await parseSessionsAsync(loadState().renames));
-      ctx.postWorkspacePath();
+      ctx.setSessions(await parseSessionsAsync(loadRenames()));
+      // `ready` comes from a webview that has never seen the workspace path:
+      // a fresh document (Refresh re-mounts it), a Sessions tab whose handler
+      // was not registered when an earlier push went out, a new editor tab, or
+      // an editor tab VS Code reloaded on being shown again. Either way the
+      // dedupe cache describes a different listener, so bypass it — otherwise
+      // "This Project" stays unscoped and lists every project.
+      ctx.postWorkspacePath(true);
       ctx.refreshSettings();
+      if (ctx.isIntroRequested()) wv.postMessage({ type: "showIntro" });
       wv.postMessage({ type: "sessions", data: groupSessions(ctx.getSessions()), stats: getStats(ctx.getSessions()) });
       postWorktrees(wv, ctx.getSessions());
-      wv.postMessage({ type: "projects", data: getUniqueProjects(ctx.getSessions()) });
-      wv.postMessage({ type: "userState", ...loadState() });
+          wv.postMessage({ type: "userState", ...loadState() });
       wv.postMessage({ type: "terminalSessions", ids: ctx.terminals.ids() });
       wv.postMessage({ type: "tempSessions", ids: getTempSessionIds() });
       const warning = getLastParseWarning();
@@ -384,7 +397,7 @@ async function handleSessionMessage(
     }
 
     case "getSessionDetail": {
-      const mode = (msg as { mode?: "first" | "last" }).mode ?? "last";
+      const mode = msg.mode ?? "last";
       const query = (msg as { query?: string }).query ?? "";
       const detail = await parseSessionDetailAsync(
         msg.sessionId,
@@ -398,27 +411,8 @@ async function handleSessionMessage(
       break;
     }
 
-    case "search": {
-      const sessions = ctx.getSessions();
-      const filtered = msg.query ? searchSessions(sessions, msg.query) : sessions;
-      wv.postMessage({ type: "sessions", data: groupSessions(filtered), stats: getStats(filtered) });
-      postWorktrees(wv, filtered);
-      break;
-    }
-
-    case "filter": {
-      const filtered = filterSessions(ctx.getSessions(), {
-        project: msg.project,
-        branch: msg.branch,
-        dateRange: msg.dateRange,
-      });
-      wv.postMessage({ type: "sessions", data: groupSessions(filtered), stats: getStats(filtered) });
-      postWorktrees(wv, filtered);
-      break;
-    }
-
     case "refresh":
-      ctx.setSessions(await parseSessionsAsync(loadState().renames));
+      ctx.setSessions(await parseSessionsAsync(loadRenames()));
       wv.postMessage({ type: "sessions", data: groupSessions(ctx.getSessions()), stats: getStats(ctx.getSessions()) });
       postWorktrees(wv, ctx.getSessions());
       ctx.buildSearchIndex();
@@ -462,8 +456,7 @@ async function handleSessionMessage(
         await openPromptInExtension(prompt);
       } else {
         // Personal fork: the user pastes only after the Claude prompt is ready.
-        const term = createTerminal("ask");
-        void launchClaudeWithInput(term, prompt);
+        launchNewChatTerminal("ask", prompt);
       }
       break;
     }
@@ -513,6 +506,14 @@ async function handleSessionMessage(
       await resumeSession(msg.sessionId, true, ctx.getSessions());
       break;
 
+    case "openSessionPanel":
+      ctx.openSessionPanel(msg.sessionId);
+      break;
+
+    case "openExplorer":
+      ctx.openExplorer();
+      break;
+
     case "pinSession": {
       const state = pinSession(msg.sessionId);
       wv.postMessage({ type: "userState", ...state });
@@ -543,42 +544,89 @@ async function handleSessionMessage(
       break;
     }
 
-    case "deleteSession": {
-      const state = deleteSession(msg.sessionId);
+    case "moveToFolder": {
+      if (msg.sessionIds.length === 0) break;
+      const folder = await pickFolder(msg.sessionIds, loadState());
+      if (folder === null) break;
+      wv.postMessage({ type: "userState", ...setSessionsFolder(msg.sessionIds, folder) });
+      break;
+    }
+
+    case "fileSessions": {
+      if (msg.sessionIds.length === 0) break;
+      wv.postMessage({ type: "userState", ...setSessionsFolder(msg.sessionIds, msg.folder) });
+      break;
+    }
+
+    case "createFolder": {
+      const name = await promptFolderName("New folder");
+      if (name === null) break;
+      createFolder(name);
+      const ids = msg.sessionIds ?? [];
+      // setSessionsFolder re-reads the state createFolder just wrote, so one
+      // post carries both the new folder and anything filed into it.
+      const state = ids.length > 0 ? setSessionsFolder(ids, name) : loadState();
       wv.postMessage({ type: "userState", ...state });
       break;
     }
 
+    case "renameFolder": {
+      const name = await promptFolderName("Rename folder", msg.folder);
+      if (name === null) break;
+      wv.postMessage({ type: "userState", ...renameFolder(msg.folder, name) });
+      break;
+    }
+
+    case "removeFolder": {
+      wv.postMessage({ type: "userState", ...removeFolder(msg.folder) });
+      break;
+    }
+
     case "confirmDelete": {
-      const result = await confirmDeleteSession(msg.sessionId, msg.callback);
-      if (result) {
-        // Post the whole freshly-loaded state rather than rebuilding it
-        // from `result`: every other userState producer spreads loadState(),
-        // and a hand-built subset silently drops any field added later.
-        wv.postMessage({ type: "userState", ...loadState() });
-        if (result.navigateToList) {
-          wv.postMessage({ type: "navigateList" });
-        }
-      }
+      const deleted = await deleteSessionsPermanently([msg.sessionId], ctx.getSessions());
+      if (deleted.length === 0) break;
+      // The files are gone, so a re-parse drops the row; the state no
+      // longer mentions it either.
+      await reparseAndPushSessions(ctx);
+      wv.postMessage({ type: "userState", ...loadState() });
+      if (msg.callback === "showList") wv.postMessage({ type: "navigateList" });
       break;
     }
 
     case "renameSession": {
       const sessions = ctx.getSessions();
       const newName = await promptRenameSession(msg.sessionId, sessions);
-      if (newName !== null) {
-        const state = renameSession(msg.sessionId, newName);
-        // Update cached session in-place instead of re-parsing all from disk
-        const target = sessions.find((s) => s.id === msg.sessionId);
-        if (target) target.name = newName.trim();
-        wv.postMessage({ type: "sessions", data: groupSessions(sessions), stats: getStats(sessions) });
-        postWorktrees(wv, sessions);
-        wv.postMessage({ type: "userState", ...state });
-        // Refresh detail view if showing this session
-        if (target) {
-          const updated = await parseSessionDetailAsync(msg.sessionId, target);
-          if (updated) wv.postMessage({ type: "sessionDetail", data: updated });
-        }
+      if (newName === null) break;
+      const inClaudeCode = await chooseRenameTarget();
+      if (inClaudeCode === undefined) break;
+      try {
+        applyRename(msg.sessionId, newName, inClaudeCode);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        void vscode.window.showErrorMessage(`Couldn't rename the session: ${reason}`);
+        break;
+      }
+      // Update the cached session in place instead of re-parsing all from
+      // disk. A cleared rename re-resolves this one session, so the name
+      // falls back to Claude Code's own rather than going blank.
+      const target = sessions.find((s) => s.id === msg.sessionId);
+      if (target) {
+        // Off-thread like every other re-parse: it rebuilds the corpus index.
+        const fresh = newName.trim()
+          ? null
+          : ((await reparseSessionsBatchAsync([msg.sessionId], loadRenames())).get(msg.sessionId) ?? null);
+        target.name = fresh?.name ?? newName.trim();
+        if (fresh?.nameSource) target.nameSource = fresh.nameSource;
+        else delete target.nameSource;
+        void ctx.terminals.rename(msg.sessionId, buildTerminalName(target, msg.sessionId));
+      }
+      wv.postMessage({ type: "sessions", data: groupSessions(sessions), stats: getStats(sessions) });
+      postWorktrees(wv, sessions);
+      wv.postMessage({ type: "userState", ...loadState() });
+      // Refresh detail view if showing this session
+      if (target) {
+        const updated = await parseSessionDetailAsync(msg.sessionId, target);
+        if (updated) wv.postMessage({ type: "sessionDetail", data: updated });
       }
       break;
     }
@@ -694,18 +742,10 @@ async function handleSessionMessage(
 
     case "bulkDeleteSessions": {
       if (msg.ids.length === 0) break;
-      const choice = await vscode.window.showWarningMessage(
-        `Delete ${msg.ids.length} session${msg.ids.length === 1 ? "" : "s"}?`,
-        {
-          modal: true,
-          detail:
-            "Selected sessions will be hidden from the list. The .jsonl files on disk are not removed; running `claude --resume` against them in a terminal still works.",
-        },
-        "Delete",
-      );
-      if (choice !== "Delete") break;
-      const state = bulkDeleteState(msg.ids);
-      wv.postMessage({ type: "userState", ...state });
+      const deleted = await deleteSessionsPermanently(msg.ids, ctx.getSessions());
+      if (deleted.length === 0) break;
+      await reparseAndPushSessions(ctx);
+      wv.postMessage({ type: "userState", ...loadState() });
       wv.postMessage({ type: "navigateList" });
       break;
     }
