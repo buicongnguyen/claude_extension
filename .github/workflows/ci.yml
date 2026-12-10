@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Version comes from package.json "packageManager". Standalone because
+      # pnpm 11 itself needs Node >= 22.13 and this step runs before
+      # setup-node; the standalone build carries its own Node.
+      - uses: pnpm/action-setup@v4
+        with:
+          standalone: true
+
+      # Same major as .nvmrc (and upstream's CI).
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Lint
+        run: pnpm exec biome check .
+
+      # Every fork feature in docs/FORK-FEATURES.md still has its guard test.
+      - name: Fork feature check
+        run: pnpm run check:fork
+
+      - name: Test
+        run: pnpm exec vitest run
+
+      - name: Build
+        run: pnpm run build
