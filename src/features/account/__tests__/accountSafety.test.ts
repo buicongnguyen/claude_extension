@@ -73,7 +73,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   closeProfileVault();
   const resolved = path.resolve(fixture.home);
-  if (!path.basename(resolved).startsWith("manager-review-") || path.dirname(resolved) !== path.resolve(require("os").tmpdir())) throw Error("Unsafe test cleanup");
+  if (!path.basename(resolved).startsWith("manager-review-") || path.dirname(resolved) !== fs.realpathSync(require("os").tmpdir())) throw Error("Unsafe test cleanup");
   fs.rmSync(resolved, { recursive: true, force: true });
 });
 
