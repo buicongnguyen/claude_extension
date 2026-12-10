@@ -22,7 +22,7 @@ Version 2.15.10 starts in **Account-focused mode** by default. It opens Account 
 
 ## Changes
 
-- Version 2.21.1-personal.1 merges upstream 2.16–2.21.1 (see [upstream's README](docs/UPSTREAM-README.md) and [CHANGELOG](CHANGELOG.md)) and keeps this fork's account, auto-continue and safety changes. Account and config locks now use upstream's shared lock module, so the fork's lock heartbeat is gone.
+- Version 2.21.1-personal.1 merges upstream 2.16–2.21.1 (see [upstream's README](docs/UPSTREAM-README.md) and [CHANGELOG](CHANGELOG.md)) and keeps this fork's account, auto-continue and safety changes. Account and config locks now use upstream's shared lock module, so the fork's lock heartbeat is gone. Since then: switching and Update ask "Which account is signed in?" when the last proven owner and `~/.claude.json` disagree; a switch never replaces a refreshed login it could not save first; usage from before a login made while VS Code was closed is hidden; Continue task and Resume after account switch work with no folder open and from sibling worktrees on Windows; the test suite passes on Windows, macOS and Linux in CI; and [docs/FORK-FEATURES.md](docs/FORK-FEATURES.md) lists every fork feature with the tests that guard it (`npm run check:fork`).
 - Version 2.15.15 changes “Log in as a new account” to ask for the other email and run `claude auth login --claudeai --email` directly. It does not log out first. The email prefills the browser form; verify the browser account before authorizing and save the new profile after login succeeds.
 - Version 2.15.14 adds a trash button and selectable delete confirmation for unreadable saved profiles, and reports deletion failures. Deleting a profile leaves the live Claude login unchanged.
 - Version 2.15.13 detects conflicting local account details, prevents stale names from replacing saved account labels, and safely repairs identity metadata on an explicit account selection when the live credentials exactly match an existing snapshot. See [account identity fixes](docs/ACCOUNT-IDENTITY-2.15.13.md).
@@ -55,11 +55,11 @@ Download the installer from the [download page](https://buicongnguyen.github.io/
 1. Disable or uninstall the original **Claude Code Manager** (`vishalguptax.claude-manager`). Both versions share command/view IDs.
 2. Keep Anthropic's official **Claude Code** extension enabled.
 3. Run **Extensions: Install from VSIX…** in VS Code.
-4. Select the downloaded `claude-manager-personal-2.15.15.vsix` and reload the window. The source copy is in `site/downloads/`; a local build writes to `dist/`.
+4. Select the downloaded `claude-manager-personal-2.21.1-personal.1.vsix` and reload the window. The source copy is in `site/downloads/`; a local build writes to `dist/`.
 
 This installer is distributed through GitHub and GitHub Pages, not the Marketplace. Building does not install it or change your accounts. On another machine, sign in to Claude and save each account again. Account snapshots, vault keys and local settings are not bundled or synchronized.
 
-To verify the installer in PowerShell, use `Get-FileHash .\claude-manager-personal-2.15.15.vsix -Algorithm SHA256` and compare with [SHA256SUMS](site/downloads/SHA256SUMS).
+To verify the installer in PowerShell, use `Get-FileHash .\claude-manager-personal-2.21.1-personal.1.vsix -Algorithm SHA256` and compare with [SHA256SUMS](site/downloads/SHA256SUMS).
 
 ## Your two-account workflow
 

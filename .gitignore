@@ -36,9 +36,9 @@ brag-output*/
 *.pem
 *.key
 docs/review/*.log
-# Publish only the reviewed installer on the download page.
-!site/downloads/claude-manager-personal-2.15.5.vsix
-!site/downloads/claude-manager-personal-2.15.6.vsix
+
+# Released installers are served by the download page.
+!site/downloads/*.vsix
 
 # macOS Finder metadata
 .DS_Store
