@@ -58,7 +58,7 @@ import {
   workspaceResolvedSignal,
   worktreesSignal,
 } from "../../model";
-import { isOtherProject, pathTail } from "../../lib";
+import { isNoFolderWindow, isOtherProject, pathTail } from "../../lib";
 import { MessageItem, fmtTokens } from "../components/MessageItem";
 import { liveTitleForStatus } from "../components/SessionItem";
 import { DetailSkeleton } from "./DetailSkeleton";
@@ -133,12 +133,15 @@ function Actions({
   d,
   isPinned,
   isDiffProject,
+  noFolder = false,
   hasOpenTerminal,
   worktree,
 }: {
   d: SessionDetail;
   isPinned: boolean;
   isDiffProject: boolean;
+  /** Fork: no folder is open, so terminal continuation stays offered. */
+  noFolder?: boolean;
   hasOpenTerminal: boolean;
   worktree?: WorktreeRef;
 }) {
@@ -200,14 +203,39 @@ function Actions({
       <>
         <div class="d-notice">
           <Icon name="circle-alert" />
-          <span>
-            This session belongs to <strong>{d.project}</strong>. Open that project to resume.
-          </span>
+          {noFolder ? (
+            <span>
+              No folder is open. Open <strong>{d.project}</strong> to work there, or continue this
+              session in a terminal in its own folder.
+            </span>
+          ) : (
+            <span>
+              This session belongs to <strong>{d.project}</strong>. Open that project to resume.
+            </span>
+          )}
         </div>
         <div class="d-actions">
           <Button variant="primary" iconName="external-link" onClick={() => sendOpenProject(d.projectPath)}>
             Open {d.project}
           </Button>
+          {noFolder ? (
+            <>
+              <Button
+                iconName="play"
+                title="After your usage limit resets, open this history in a terminal in the session's folder and submit a request to continue the unfinished task"
+                onClick={() => sendContinueTask(d.id)}
+              >
+                Continue task
+              </Button>
+              <Button
+                iconName="refresh-cw"
+                title="After closing Claude and switching accounts, resume this history in a new terminal in the session's folder"
+                onClick={() => sendFreshResume(d.id)}
+              >
+                Resume after account switch
+              </Button>
+            </>
+          ) : null}
           {isClaudeCodeExtensionInstalled() ? (
             <Button
               iconName="message-square"
@@ -433,12 +461,14 @@ export function DetailView({ context }: DetailViewProps) {
   const branch = d.branch && d.branch !== "HEAD" ? d.branch : "";
   const worktrees = worktreesSignal.value;
   const worktree = worktrees[d.id];
-  const isDiffProject = isOtherProject(d, {
+  const scope = {
     currentProject: currentProjectSignal.value,
     repoRoot: currentRepoRootSignal.value,
     worktrees,
     workspaceResolved: workspaceResolvedSignal.value,
-  });
+  };
+  const isDiffProject = isOtherProject(d, scope);
+  const noFolder = isNoFolderWindow(scope);
   const isPinned = pinnedSignal.value.has(d.id);
   // Detail info row only for real (non-main) worktrees — the main checkout is
   // the default and needs no callout.
@@ -480,7 +510,14 @@ export function DetailView({ context }: DetailViewProps) {
   return (
     <div class="panel" id="detailView">
       <DetailNav sessionId={d.id} context={context} />
-      {d.previewLimited ? <div class="d-notice">Preview limited for a large conversation. Open it in Claude or export the original transcript for complete content.</div> : null}
+      {d.previewLimited ? (
+        <div class="d-notice">
+          {d.detailMode === "all" && !d.detailQuery && d.messages.length < (d.totalMessages ?? 0)
+            ? `Showing the first ${d.messages.length.toLocaleString("en-US")} of ${(d.totalMessages ?? 0).toLocaleString("en-US")} messages. `
+            : "Preview limited for a large conversation. "}
+          Open it in Claude or export the original transcript for complete content.
+        </div>
+      ) : null}
 
       <div class="d-head">
         <div class="d-title" title={d.name || d.summary}>
@@ -565,6 +602,7 @@ export function DetailView({ context }: DetailViewProps) {
         d={d}
         isPinned={isPinned}
         isDiffProject={isDiffProject}
+        noFolder={noFolder}
         hasOpenTerminal={openTerminalsSignal.value.has(d.id) || Boolean(d.isLive)}
         worktree={worktree}
       />

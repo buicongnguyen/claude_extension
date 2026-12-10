@@ -12,6 +12,10 @@ const vfs = vi.hoisted(() => ({
   writes: 0,
   descriptors: new Map<number, string>(),
   nextFd: 100,
+  /** Error code every read fails with ("" = reads work). */
+  failRead: "",
+  /** Counts credential reads (on macOS each one spawns `security`). */
+  credReads: 0,
 }));
 const identity = vi.hoisted(() => ({ uuid: "acct-a" }));
 
@@ -24,7 +28,7 @@ vi.mock("fs", () => {
   const enoent = (): never => fail("ENOENT");
   return {
     existsSync: (p: string): boolean => p in vfs.files,
-    readFileSync: (p: string): string => vfs.files[p] ?? enoent(),
+    readFileSync: (p: string): string => (vfs.failRead ? fail(vfs.failRead) : vfs.files[p] ?? enoent()),
     lstatSync: (p: string): { isFile: () => boolean; mode: number } => {
       if (!Object.hasOwn(vfs.files, p)) enoent();
       return { isFile: () => true, mode: 0o600 };
@@ -66,13 +70,27 @@ vi.mock("../profiles", () => ({
 }));
 
 /** When the live login last changed (a switch, /login or token refresh). */
-const login = vi.hoisted(() => ({ changedAt: 0, signedIn: true }));
+const login = vi.hoisted(() => ({ changedAt: 0, signedIn: true, hash: "" }));
 vi.mock("../credentials", () => ({
-  readCredentials: () => (login.signedIn ? { raw: "{}", hash: "h", source: { kind: "file", locator: "x" } } : null),
+  readCredentials: () => {
+    vfs.credReads++;
+    // A different login has different tokens: tie the hash to the account
+    // unless a test pins it (same tokens, another name in ~/.claude.json).
+    return login.signedIn
+      ? { raw: "{}", hash: login.hash || `h-${identity.uuid}`, source: { kind: "file", locator: "x" } }
+      : null;
+  },
   credentialsChangedAt: () => login.changedAt,
 }));
+/** The account ~/.claude.json names, as the mtime cache returns it ("" = none). */
+const config = vi.hoisted(() => ({ uuid: "" }));
+vi.mock("../../../core/claudeJsonCache", () => ({
+  readClaudeJsonParsed: () => (config.uuid ? { oauthAccount: { accountUuid: config.uuid } } : null),
+}));
 
-import { liveAccountSince, readProfileQuota, readQuotaHistory, rememberActiveQuota } from "../quotaHistory";
+import {
+  _resetLiveAccountMemo, liveAccountSince, readProfileQuota, readQuotaHistory, rememberActiveQuota,
+} from "../quotaHistory";
 import { QUOTA_HISTORY_FILE } from "../../../core/config";
 
 const HOUR = 60 * 60_000;
@@ -115,6 +133,11 @@ beforeEach(() => {
   identity.uuid = "acct-a";
   login.changedAt = 0;
   login.signedIn = true;
+  login.hash = "";
+  vfs.failRead = "";
+  vfs.credReads = 0;
+  config.uuid = "";
+  _resetLiveAccountMemo();
 });
 
 describe("rememberActiveQuota", () => {
@@ -228,7 +251,7 @@ describe("liveAccountSince (fork: login changes noticed after a restart)", () =>
     login.changedAt = Date.parse("2026-09-14T10:30:00.000Z");
     expect(liveAccountSince()).toBe(login.changedAt);
     // Kept in the file, so a later read (a restart) gets the same answer.
-    expect(readQuotaHistory()?.live).toEqual({ accountUuid: "acct-b", since: login.changedAt });
+    expect(readQuotaHistory()?.live).toMatchObject({ accountUuid: "acct-b", since: login.changedAt });
     login.changedAt = 0;
     expect(liveAccountSince()).toBe(Date.parse("2026-09-14T10:30:00.000Z"));
   });
@@ -253,6 +276,118 @@ describe("liveAccountSince (fork: login changes noticed after a restart)", () =>
     rememberActiveQuota(reading("2026-09-14T10:45:00.000Z", 9));
     expect(readProfileQuota("acct-b")?.sevenDayPercent).toBe(9);
     expect(readProfileQuota("acct-a")?.sevenDayPercent).toBe(62);
+  });
+
+  it("never overwrites a file it cannot read right now, nor one from a newer version", () => {
+    rememberActiveQuota(reading("2026-09-14T10:00:00.000Z", 62));
+    const before = vfs.files[QUOTA_HISTORY_FILE];
+    vfs.failRead = "EBUSY";
+    identity.uuid = "acct-b";
+    login.changedAt = Date.parse("2026-09-14T10:30:00.000Z");
+    liveAccountSince();
+    rememberActiveQuota(reading("2026-09-14T11:00:00.000Z", 9));
+    vfs.failRead = "";
+    expect(vfs.files[QUOTA_HISTORY_FILE]).toBe(before);
+    expect(readProfileQuota("acct-a")?.sevenDayPercent).toBe(62);
+
+    const newer = JSON.stringify({ version: 2, accounts: { x: {} }, somethingNew: true });
+    vfs.files[QUOTA_HISTORY_FILE] = newer;
+    identity.uuid = "acct-c";
+    liveAccountSince();
+    rememberActiveQuota(reading("2026-09-14T12:00:00.000Z", 5));
+    expect(vfs.files[QUOTA_HISTORY_FILE]).toBe(newer);
+  });
+
+  it("treats an unreadable record as unknown, not absent, and never writes that guess", () => {
+    rememberActiveQuota(reading("2026-09-14T10:00:00.000Z", 62));
+    liveAccountSince();
+    const before = vfs.files[QUOTA_HISTORY_FILE];
+    // VS Code closed; /login as B at 10:30; on the first look after the
+    // restart the history file is busy.
+    identity.uuid = "acct-b";
+    login.changedAt = Date.parse("2026-09-14T10:30:00.000Z");
+    vfs.failRead = "EBUSY";
+    expect(liveAccountSince()).toBe(login.changedAt);
+    expect(liveAccountSince()).toBe(login.changedAt);
+    // A's old render is still not filed or shown as B's.
+    rememberActiveQuota(reading("2026-09-14T10:00:00.000Z", 62));
+    vfs.failRead = "";
+    expect(vfs.files[QUOTA_HISTORY_FILE]).toBe(before);
+    // Readable again: the file decides, and the real change is recorded.
+    expect(liveAccountSince()).toBe(Date.parse("2026-09-14T10:30:00.000Z"));
+    expect(readQuotaHistory()?.live).toMatchObject({ accountUuid: "acct-b", since: Date.parse("2026-09-14T10:30:00.000Z") });
+    expect(readProfileQuota("acct-b")).toBeNull();
+  });
+
+  it("still starts afresh from a corrupt file", () => {
+    vfs.files[QUOTA_HISTORY_FILE] = "{ not json";
+    rememberActiveQuota(reading("2026-09-14T10:00:00.000Z", 62));
+    expect(readProfileQuota("acct-a")?.sevenDayPercent).toBe(62);
+  });
+
+  it("does not read the credential store while ~/.claude.json still names the recorded account", () => {
+    config.uuid = "acct-a";
+    liveAccountSince();
+    vfs.credReads = 0;
+    for (let i = 0; i < 5; i++) liveAccountSince();
+    expect(vfs.credReads).toBe(0);
+  });
+
+  it("keeps the time when only the name in ~/.claude.json changes, not the tokens", () => {
+    liveAccountSince();
+    identity.uuid = "acct-b";
+    login.changedAt = Date.parse("2026-09-14T10:30:00.000Z");
+    expect(liveAccountSince()).toBe(Date.parse("2026-09-14T10:30:00.000Z"));
+    // A stale Claude process writes A's name back over B's tokens.
+    login.hash = "h-acct-b";
+    identity.uuid = "acct-a";
+    login.changedAt = 0;
+    expect(liveAccountSince()).toBe(Date.parse("2026-09-14T10:30:00.000Z"));
+    identity.uuid = "acct-b";
+    expect(liveAccountSince()).toBe(Date.parse("2026-09-14T10:30:00.000Z"));
+  });
+
+  it("files a login's figures under its own account while a stale name sits in ~/.claude.json", () => {
+    liveAccountSince();
+    identity.uuid = "acct-b";
+    login.hash = "h-acct-b";
+    login.changedAt = Date.parse("2026-09-14T10:30:00.000Z");
+    liveAccountSince();
+    // A stale Claude process writes A's name back over B's tokens.
+    identity.uuid = "acct-a";
+    login.changedAt = 0;
+    rememberActiveQuota(reading("2026-09-14T11:00:00.000Z", 9));
+    expect(readProfileQuota("acct-b")?.sevenDayPercent).toBe(9);
+    expect(readProfileQuota("acct-a")).toBeNull();
+    expect(readQuotaHistory()?.live).toMatchObject({ accountUuid: "acct-b" });
+  });
+
+  it("re-stamps a record left in the future by a clock that ran ahead", () => {
+    vfs.files[QUOTA_HISTORY_FILE] = JSON.stringify({
+      version: 1, accounts: {}, live: { accountUuid: "acct-a", since: Date.now() + 86_400_000 },
+    });
+    const since = liveAccountSince();
+    expect(since).toBeLessThanOrEqual(Date.now());
+  });
+
+  it("remembers the record in this session when the file cannot be written", () => {
+    liveAccountSince();
+    identity.uuid = "acct-b";
+    login.changedAt = Date.parse("2026-09-14T10:30:00.000Z");
+    const spy = vi.spyOn(JSON, "stringify").mockImplementation(() => {
+      throw new Error("disk full");
+    });
+    try {
+      expect(liveAccountSince()).toBe(Date.parse("2026-09-14T10:30:00.000Z"));
+      login.changedAt = 0;
+      // Not re-stamped as "now" on every call while the disk is full.
+      expect(liveAccountSince()).toBe(Date.parse("2026-09-14T10:30:00.000Z"));
+    } finally {
+      spy.mockRestore();
+    }
+    // Saved once the disk has room again.
+    liveAccountSince();
+    expect(readQuotaHistory()?.live).toMatchObject({ accountUuid: "acct-b", since: Date.parse("2026-09-14T10:30:00.000Z") });
   });
 
   it("keeps the record when per-account figures are written", () => {

@@ -739,8 +739,8 @@ export function setProjectMcpServerDisabled(
       };
     }
   }
-  // Fork: an empty ~/.claude.json is refused, not answered with `{}`.
-  const read = readJsonObjectForWrite(filePath, { refuseEmpty: filePath === CLAUDE_JSON_FILE });
+  // filePath is always a settings.local.json here, never ~/.claude.json.
+  const read = readJsonObjectForWrite(filePath);
   if (!read.ok) return { ok: false, error: `${describeReadRefusal(filePath, read)}.` };
   const data = read.data as McpToggleSettingsShape;
 

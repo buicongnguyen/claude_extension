@@ -30,6 +30,7 @@ export {
   buildWorktreeOptions,
   currentRepoRoot,
   hasWorktrees,
+  isNoFolderWindow,
   isOtherProject,
   isSameRepo,
   matchesWorktreeFilter,

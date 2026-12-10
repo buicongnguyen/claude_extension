@@ -40,7 +40,7 @@ import {
   workspaceResolvedSignal,
   worktreesSignal,
 } from "../../model";
-import { isOtherProject } from "../../lib";
+import { isNoFolderWindow, isOtherProject } from "../../lib";
 import {
   sendGetSessionDetail,
   sendContinueTask,
@@ -196,7 +196,9 @@ export function ListView() {
                 hasOpenTerminal={openTerminals.has(row.session.id)}
                 isTemp={tempSessions.has(row.session.id)}
                 worktree={worktrees[row.session.id]}
-                isDiffProject={isOtherProject(row.session, workspace)}
+                // Fork: with no folder open the row's play button (Continue
+                // task in a terminal) still works, so it stays visible.
+                isDiffProject={isOtherProject(row.session, workspace) && !isNoFolderWindow(workspace)}
                 onSelect={openDetail}
                 onResume={resume}
                 onView={view}

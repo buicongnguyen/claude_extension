@@ -20,7 +20,8 @@ vi.mock("../../../core/config", () => ({
 let existing: Set<string>;
 vi.mock("fs", async (importActual) => {
   const actual = await importActual<typeof import("fs")>();
-  return { ...actual, existsSync: (p: string) => existing.has(p) };
+  // Forward slashes, so a path.join on Windows finds the POSIX-spelled fixtures.
+  return { ...actual, existsSync: (p: string) => existing.has(p.replace(/\\/g, "/")) };
 });
 
 // Capture the git spawn so tests can assert an ARGUMENT ARRAY (no shell).
@@ -112,6 +113,26 @@ describe("createWorktreeForSession", () => {
     expect(terminalCalls).toHaveLength(1);
     expect(terminalCalls[0].cwd).toBe("/repo/.claude/worktrees/feat");
     expect(terminalCalls[0].sent).toEqual([`claude --resume ${sess.id}`]);
+  });
+
+  it("keeps the folder's case when it recreates the worktree (fork)", async () => {
+    const sess = makeSession({ projectPath: "/Users/Me/My Repo/.claude/worktrees/Feat" });
+    existing = new Set(["/Users/Me/My Repo", "/Users/Me/My Repo/.git"]);
+    execFileSync.mockReturnValue("");
+    vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Recreate & Resume" as never);
+
+    await createWorktreeForSession(sess.id, [sess]);
+
+    const [, args] = execFileSync.mock.calls[0];
+    expect(args).toEqual([
+      "-C",
+      "/Users/Me/My Repo",
+      "worktree",
+      "add",
+      "/Users/Me/My Repo/.claude/worktrees/Feat",
+      "worktree-feat",
+    ]);
+    expect(terminalCalls[0].cwd).toBe("/Users/Me/My Repo/.claude/worktrees/Feat");
   });
 
   it("rejects a path that is not a Claude worktree", async () => {

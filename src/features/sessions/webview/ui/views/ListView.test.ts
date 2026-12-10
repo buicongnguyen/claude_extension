@@ -14,6 +14,7 @@ import {
   searchQuerySignal,
   selectionSignal,
   sessionsSignal,
+  setWorkspacePath,
   _resetSessionsSignals,
 } from "../../model";
 
@@ -253,4 +254,26 @@ it("the row Play button requests continuation rather than only opening the old c
   expect(play.title).toBe("Continue task in terminal");
   fireEvent.click(play);
   expect(post).toHaveBeenCalledExactlyOnceWith({ type: "resumeSession", sessionId: "stopped-1", continueTask: true });
+});
+
+it("keeps the row Play button (Continue task) in a window with no folder open (fork)", () => {
+  _resetSessionsSignals(); post.mockClear();
+  setWorkspacePath("");
+  filterProjectSignal.value = "all";
+  sessionsSignal.value = [session("stopped-2", { isLive: false, endTime: Date.now() })];
+  const { container } = render(h(ListView, {}));
+  const play = container.querySelector(".session-item .item-resume") as HTMLButtonElement;
+  expect(play?.title).toBe("Continue task in terminal");
+  fireEvent.click(play);
+  expect(post).toHaveBeenCalledExactlyOnceWith({ type: "resumeSession", sessionId: "stopped-2", continueTask: true });
+});
+
+it("hides the row Play button for another project's session while a folder is open", () => {
+  _resetSessionsSignals(); post.mockClear();
+  setWorkspacePath("/somewhere/else");
+  filterProjectSignal.value = "all";
+  sessionsSignal.value = [session("other-1", { isLive: false, endTime: Date.now() })];
+  const { container } = render(h(ListView, {}));
+  expect(container.querySelector(".session-item")).toBeTruthy();
+  expect(container.querySelector(".session-item .item-resume")).toBeNull();
 });

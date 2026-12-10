@@ -4,6 +4,7 @@ import {
   buildWorktreeOptions,
   currentRepoRoot,
   hasWorktrees,
+  isNoFolderWindow,
   isOtherProject,
   isSameRepo,
   matchesWorktreeFilter,
@@ -60,6 +61,20 @@ describe("currentRepoRoot", () => {
     expect(currentRepoRoot(wt, "/repo/feat/")).toBe("/repo");
   });
 
+  it("matches git's Windows spelling against VS Code's (fork)", () => {
+    // git: C:/Users/...; VS Code: c:\Users\... for the same folder.
+    const wt: WorktreeMap = { a: ref({ path: "C:/Users/Me/repo/feat", repoRoot: "C:/Users/Me/repo" }) };
+    expect(currentRepoRoot(wt, "c:\\Users\\Me\\repo\\feat")).toBe("C:/Users/Me/repo");
+    const s = session({ id: "a", projectKey: "c:/users/me/repo/other" });
+    const ws = {
+      currentProject: "c:/users/me/repo/main",
+      repoRoot: currentRepoRoot(wt, "c:\\Users\\Me\\repo\\feat"),
+      worktrees: wt,
+      workspaceResolved: true,
+    };
+    expect(isOtherProject(s, ws)).toBe(false);
+  });
+
   it("returns null when nothing matches or the workspace path is empty", () => {
     const wt: WorktreeMap = { a: ref({ path: "/repo/feat" }) };
     expect(currentRepoRoot(wt, "/elsewhere")).toBeNull();
@@ -102,6 +117,13 @@ describe("isOtherProject", () => {
   it("treats nothing as another project's before the workspace is known", () => {
     const unknown = { ...ws, currentProject: "", workspaceResolved: false };
     expect(isOtherProject(session({ id: "a" }), unknown)).toBe(false);
+  });
+
+  it("names the no-folder window only once the workspace is known (fork)", () => {
+    expect(isNoFolderWindow({ ...ws, currentProject: "" })).toBe(true);
+    expect(isNoFolderWindow({ ...ws, currentProject: "", workspaceResolved: false })).toBe(false);
+    expect(isNoFolderWindow(ws)).toBe(false);
+    expect(isNoFolderWindow({ ...ws, currentProject: "", repoRoot: "/repo" })).toBe(false);
   });
 });
 

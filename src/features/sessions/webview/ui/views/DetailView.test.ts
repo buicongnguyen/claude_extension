@@ -168,13 +168,28 @@ describe("DetailView", () => {
     expect(getByText(/Open .* to resume/)).toBeTruthy();
   });
 
-  it("shows the cross-project notice when the window has no folder open", () => {
+  it("with no folder open, offers Open project plus the terminal actions that need no folder (fork)", () => {
     setWorkspacePath("");
     detailSignal.value = detail({ project: "proj", projectKey: "proj" });
-    const { container, queryByText } = render(h(DetailView, { context: "sidebar" }));
-    expect(container.querySelector(".d-notice")).toBeTruthy();
+    const { container, queryByText, getByRole } = render(h(DetailView, { context: "sidebar" }));
+    expect(container.querySelector(".d-notice")?.textContent).toContain("No folder is open");
+    expect(getByRole("button", { name: "Open proj" })).toBeTruthy();
+    // Opening history in place and the wait-in-this-project flow still need the project.
     expect(queryByText("Open conversation")).toBeNull();
+    expect(queryByText("Wait and auto-continue")).toBeNull();
+    post.mockClear(); // Ignore the transcript request emitted on mount.
+    fireEvent.click(getByRole("button", { name: "Continue task" }));
+    expect(post).toHaveBeenLastCalledWith({ type: "resumeSession", sessionId: "a", continueTask: true });
+    fireEvent.click(getByRole("button", { name: "Resume after account switch" }));
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps only Open project for another project's session while a folder is open", () => {
+    currentProjectSignal.value = "other";
+    detailSignal.value = detail({ project: "proj", projectKey: "proj" });
+    const { queryByText } = render(h(DetailView, { context: "sidebar" }));
     expect(queryByText("Continue task")).toBeNull();
+    expect(queryByText("Resume after account switch")).toBeNull();
   });
 
   it("offers separate open and continue actions for a same-project session", () => {
@@ -210,6 +225,13 @@ describe("DetailView", () => {
       mode: "all",
       query: "",
     });
+  });
+
+  it("says how much of a capped All view is shown", () => {
+    currentProjectSignal.value = "proj";
+    detailSignal.value = detail({ detailMode: "all", totalMessages: 6000, previewLimited: true });
+    const { container } = render(h(DetailView, { context: "sidebar" }));
+    expect(container.querySelector(".d-notice")?.textContent).toContain("Showing the first 2 of 6,000 messages.");
   });
 
   it("renders the whole transcript oldest-first in all mode", () => {

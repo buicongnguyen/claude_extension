@@ -34,7 +34,7 @@ import { clearClaudeJsonCache } from "../../../core/claudeJsonCache";
 import {
   saveProfile, switchProfile, findInterruptedSwitch, getActiveProfileSlug, liveOwnerSlug, removeProfile,
 } from "../profiles";
-import { switchProfileWithConfirmation } from "../../sessions/profileActions";
+import { switchProfileWithConfirmation, updateProfileWithConfirmation } from "../../sessions/profileActions";
 
 const originalPlatform = process.platform;
 const config = fixture.json;
@@ -125,6 +125,31 @@ describe("fresh reads under account mutation locks", () => {
     expect(JSON.parse(keychainRaw)).toEqual(rotated);
   });
 
+  it("does not replace a refreshed login when the save before the switch could not read it for a moment (fork)", () => {
+    // The panel saw alice signed in, then her tokens refreshed.
+    seedAccounts(); login("alice"); readCredentialsForWrite();
+    expect(getActiveProfileSlug()).toBe("account-1");
+    keychainRaw = tokens("alice", "rotated");
+    identityRewritten();
+    // Only the outgoing save's reads fail (a Keychain hiccup); the switch's
+    // own read under the locks then succeeds.
+    const passThrough = security.getMockImplementation()!;
+    security.mockImplementation((binary: string, args: string[]) => {
+      if (args[0] === "find-generic-password" && new Error().stack?.includes("syncActiveProfile")) {
+        throw Object.assign(Error("Synthetic busy read"), { status: 36 });
+      }
+      return passThrough(binary, args);
+    });
+    expect(switchProfile("account-2")).toMatchObject({ ok: false, error: "copy-failed" });
+    expect(keychainRaw).toBe(tokens("alice", "rotated"));
+    expect(snapshot("account-1").credsRaw).toBe(tokens("alice"));
+    security.mockImplementation(passThrough);
+    // Once the save can read, it saves first and the switch goes ahead.
+    expect(switchProfile("account-2")).toMatchObject({ ok: true });
+    expect(snapshot("account-1").credsRaw).toBe(tokens("alice", "rotated"));
+    expect(JSON.parse(keychainRaw)).toEqual(JSON.parse(tokens("bob")));
+  });
+
   it("never asks, and never files two changed opaque tokens hidden by a prior UI read until their owner is certain", async () => {
     // Once the 3 s Keychain cache has expired, the panel's read sees alice's
     // exact saved tokens, which proves the owner; it then caches them.
@@ -169,6 +194,82 @@ describe("fresh reads under account mutation locks", () => {
     expect(snapshot("account-2").credsRaw).toBe(tokens("bob", "rotated"));
     expect(snapshot("account-1").credsRaw).toBe(tokens("alice"));
     expect(JSON.parse(keychainRaw)).toEqual(JSON.parse(tokens("alice")));
+  });
+
+  it("asks the same two-choice question from the Update button, never filing the owner's tokens under the stale name", async () => {
+    // Bob was proven live; a stale Claude process renamed ~/.claude.json to
+    // alice, then bob's tokens refreshed. The panel offers Update on alice.
+    seedAccounts(); login("alice"); keychainRaw = tokens("bob", "rotated");
+    identityRewritten();
+    const warning = vi.spyOn(vscode.window, "showWarningMessage").mockImplementation(
+      (async (_msg: string, _opts: unknown, ...items: string[]) => items.find((i) => i.includes("bob@"))) as never);
+    expect((await updateProfileWithConfirmation("account-1")).ok).toBe(true);
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining("Which account"), expect.anything(),
+      expect.anything(), expect.anything());
+    expect(snapshot("account-1").credsRaw).toBe(tokens("alice"));
+    expect(snapshot("account-2").credsRaw).toBe(tokens("bob", "rotated"));
+  });
+
+  it("refuses the answer when another /login lands while the question is open", async () => {
+    seedAccounts(); login("alice"); keychainRaw = tokens("alice", "unseen");
+    identityRewritten();
+    vi.spyOn(vscode.window, "showWarningMessage").mockImplementation(
+      (async (_msg: string, _opts: unknown, ...items: string[]) => {
+        keychainRaw = tokens("carol"); // a terminal /login finishes meanwhile
+        return items.find((i) => i.includes("alice@"));
+      }) as never);
+    expect(await switchProfileWithConfirmation("account-2")).toMatchObject({ ok: false, error: "stale-confirmation" });
+    // Carol's tokens were filed nowhere, and both saved logins are intact.
+    expect(snapshot("account-1").credsRaw).toBe(tokens("alice"));
+    expect(snapshot("account-2").credsRaw).toBe(tokens("bob"));
+    expect(keychainRaw).toBe(tokens("carol"));
+  });
+
+  it("keeps the answer when Claude only rewrites other parts of ~/.claude.json meanwhile (fork)", async () => {
+    seedAccounts(); login("alice"); keychainRaw = tokens("alice", "unseen");
+    identityRewritten();
+    vi.spyOn(vscode.window, "showWarningMessage").mockImplementation(
+      (async (_msg: string, _opts: unknown, ...items: string[]) => {
+        // A running Claude bumps a counter; the account it names is unchanged.
+        const cfg = JSON.parse(fs.readFileSync(config, "utf8"));
+        cfg.numStartups = 42;
+        fs.writeFileSync(config, JSON.stringify(cfg)); clearClaudeJsonCache();
+        return items.find((i) => i.includes("alice@"));
+      }) as never);
+    expect(await switchProfileWithConfirmation("account-2")).toMatchObject({ ok: true });
+    expect(snapshot("account-1").credsRaw).toBe(tokens("alice", "unseen"));
+    expect(snapshot("account-2").credsRaw).toBe(tokens("bob"));
+  });
+
+  it("tells the user how to check, and which plan the current login matches", async () => {
+    const withPlan = (account: string, plan: string, generation = "old") => JSON.stringify({ claudeAiOauth: {
+      ...JSON.parse(tokens(account, generation)).claudeAiOauth, subscriptionType: plan,
+    } });
+    login("alice"); keychainRaw = withPlan("alice", "pro"); expect(saveProfile("Account 1").ok).toBe(true);
+    login("bob"); keychainRaw = withPlan("bob", "max"); expect(saveProfile("Account 2").ok).toBe(true);
+    login("alice"); keychainRaw = withPlan("alice", "pro", "unseen");
+    identityRewritten();
+    const warning = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue(undefined);
+    await switchProfileWithConfirmation("account-2");
+    const detail = (warning.mock.calls[0][1] as { detail: string }).detail;
+    expect(detail).toContain("plan (pro) matches alice@example.test's saved login");
+    expect(detail).toContain("run /status in Claude");
+  });
+
+  it("never follows a link planted where the owner marker lives", () => {
+    const outside = path.join(fixture.home, "outside.txt");
+    fs.writeFileSync(outside, "untouched");
+    fs.mkdirSync(fixture.vault, { recursive: true });
+    try {
+      fs.symlinkSync(outside, path.join(fixture.vault, ".live-owner"), "file");
+    } catch {
+      return; // creating links needs extra rights on some Windows setups
+    }
+    expect(liveOwnerSlug()).toBeNull();
+    seedAccounts();
+    expect(fs.readFileSync(outside, "utf8")).toBe("untouched");
+    expect(fs.lstatSync(path.join(fixture.vault, ".live-owner")).isSymbolicLink()).toBe(false);
+    expect(liveOwnerSlug()).toBe("account-2");
   });
 
   it("does not replace a denied current login or create a switch journal", () => {
@@ -261,6 +362,33 @@ describe("fresh interrupted-switch verification", () => {
     expect(snapshot("account-1")).toEqual(before.a);
     expect(snapshot("account-2")).toEqual(before.b);
     expect(fs.readFileSync(config, "utf8")).toBe(before.config);
+  });
+
+  it("still refuses when the pending journal is from a newer version, and keeps it", () => {
+    leaveCommittedJournal(); readCredentialsForWrite();
+    const newer = JSON.stringify({ claudeManagerSwitch: 2, somethingNew: true });
+    fs.writeFileSync(journal, newer); backdate(journal, 120_000);
+    keychainRaw = tokens("charlie");
+    const before = { a: snapshot("account-1"), b: snapshot("account-2") };
+    expect(switchProfile("account-2")).toMatchObject({ ok: false });
+    expect(keychainRaw).toBe(tokens("charlie"));
+    expect(snapshot("account-1")).toEqual(before.a);
+    expect(snapshot("account-2")).toEqual(before.b);
+    expect(fs.readFileSync(journal, "utf8")).toBe(newer);
+  });
+
+  it("clears a damaged journal of its own so it stops blocking saves (fork)", () => {
+    seedAccounts();
+    fs.writeFileSync(journal, "{ damaged"); backdate(journal, 120_000);
+    expect(findInterruptedSwitch()).toBeNull();
+    expect(fs.existsSync(journal)).toBe(false);
+    fs.writeFileSync(journal, JSON.stringify({ claudeManagerSwitch: 1 })); backdate(journal, 120_000);
+    expect(findInterruptedSwitch()).toBeNull();
+    expect(fs.existsSync(journal)).toBe(false);
+    // One under a minute old may be another window mid-switch: left alone.
+    fs.writeFileSync(journal, "{ damaged");
+    expect(findInterruptedSwitch()).toBeNull();
+    expect(fs.existsSync(journal)).toBe(true);
   });
 
   it("keeps the journal on denied reads and resolves it once the Keychain is readable", () => {

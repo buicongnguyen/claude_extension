@@ -381,6 +381,15 @@ async function handleSessionMessage(
         ctx.setSessions(await parseSessionsAsync(loadRenames()));
       } catch (err) {
         parseError = err instanceof Error ? err.message : String(err);
+        // Same record the dispatcher keeps for a thrown handler, so a bug
+        // report still carries the host half of this failure.
+        console.error("[claude-manager] Session list failed during ready:", parseError);
+        recordHostError({
+          at: Date.now(),
+          source: "host:ready",
+          message: parseError,
+          stack: err instanceof Error ? err.stack : undefined,
+        });
       }
       // `ready` comes from a webview that has never seen the workspace path:
       // a fresh document (Refresh re-mounts it), a Sessions tab whose handler

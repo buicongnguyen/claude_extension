@@ -1,5 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import * as vscode from "vscode";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
 
 // Stub config paths so importing commands doesn't reach into real dirs.
 // The CLI's title settings live in the user's real ~/.claude; pin the default.
@@ -513,23 +516,41 @@ describe("continuation after the same account's usage resets", () => {
     const info = vi.spyOn(vscode.window, "showInformationMessage");
     await continueStoppedTask(sess.id, [sess]); expect(info).toHaveBeenCalled(); expect(sentText).toEqual([]);
   });
-  it("continues in the session's folder when no folder is open, instead of only opening a window", async () => {
-    const sess = makeSession({ entrypoint: "cli" });
+  /** A real session folder for the no-folder-open paths, which check it exists. */
+  function withSessionFolder(run: (dir: string) => Promise<void>): Promise<void> {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cm-resume-"));
+    return run(dir).finally(() => fs.rmSync(dir, { recursive: true, force: true }));
+  }
+  it("continues in the session's folder when no folder is open, instead of only opening a window", () => withSessionFolder(async (dir) => {
+    const sess = makeSession({ entrypoint: "cli", projectPath: dir });
     (vscode.workspace as { workspaceFolders: unknown }).workspaceFolders = [];
     vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Old session closed — continue" as never);
     const exec = vi.spyOn(vscode.commands, "executeCommand").mockResolvedValue(undefined as never);
     await continueStoppedTask(sess.id, [sess]);
     expect(exec).not.toHaveBeenCalledWith("vscode.openFolder", expect.anything(), expect.anything());
     expect(sentText).toEqual(['claude --resume sess-1 "Continue the interrupted task from where you stopped. Check existing progress before repeating any actions."']);
-  });
-  it("resumes after an account switch when no folder is open", async () => {
-    const sess = makeSession({ entrypoint: "cli" });
+  }));
+  it("resumes after an account switch when no folder is open", () => withSessionFolder(async (dir) => {
+    const sess = makeSession({ entrypoint: "cli", projectPath: dir });
     (vscode.workspace as { workspaceFolders: unknown }).workspaceFolders = [];
     vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Old session closed — resume" as never);
     const exec = vi.spyOn(vscode.commands, "executeCommand").mockResolvedValue(undefined as never);
     await resumeAfterAccountSwitch(sess.id, [sess]);
     expect(exec).not.toHaveBeenCalledWith("vscode.openFolder", expect.anything(), expect.anything());
     expect(sentText).toEqual(["claude --resume sess-1"]);
+  }));
+  it("refuses, before asking, when no folder is open and the session's folder is gone", async () => {
+    const gone = path.join(os.tmpdir(), "cm-resume-missing-folder-that-does-not-exist");
+    const sess = makeSession({ entrypoint: "cli", projectPath: gone });
+    (vscode.workspace as { workspaceFolders: unknown }).workspaceFolders = [];
+    const warning = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Old session closed — continue" as never);
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    await continueStoppedTask(sess.id, [sess]);
+    await resumeAfterAccountSwitch(sess.id, [sess]);
+    expect(error).toHaveBeenCalledTimes(2);
+    expect(String(error.mock.calls[0][0])).toContain("folder is unavailable");
+    expect(warning).not.toHaveBeenCalled();
+    expect(sentText).toEqual([]);
   });
   it("coalesces repeated Continue clicks while confirmation is pending", async () => {
     const sess = makeSession(); mockSameWorkspace(sess); mockBranch("main");

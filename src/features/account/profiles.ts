@@ -516,7 +516,10 @@ const LIVE_OWNER_FILE = ".live-owner";
 /** Slot the live login last provably belonged to, or null when unknown. */
 export function liveOwnerSlug(): string | null {
   try {
-    const slug = fs.readFileSync(path.join(getProfileDirectory(), LIVE_OWNER_FILE), "utf-8").trim();
+    const file = path.join(getProfileDirectory(), LIVE_OWNER_FILE);
+    // A link planted in its place is not ours: never follow it.
+    if (!fs.lstatSync(file).isFile()) return null;
+    const slug = fs.readFileSync(file, "utf-8").trim();
     return /^[a-z0-9_-]+$/.test(slug) ? slug : null;
   } catch {
     return null;
@@ -534,6 +537,13 @@ function noteLiveOwner(slug: string | null): void {
     }
     if (liveOwnerSlug() === slug) return;
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // writeFileAtomic writes through a symlink; drop a planted one first so
+    // the marker can never land outside the vault.
+    try {
+      if (fs.lstatSync(file).isSymbolicLink()) fs.rmSync(file, { force: true });
+    } catch {
+      // Absent: nothing to drop.
+    }
     writeFileAtomic(file, `${slug}\n`);
   } catch {
     // Without it an unsure sync asks the user instead; nothing is lost.
@@ -801,8 +811,16 @@ export interface ProfileUpdateApproval {
 function approvalFor(slug: string, pair: { claudeJsonRaw: string; credsRaw: string }, saved: AccountSnapshot): ProfileUpdateApproval {
   return { slug, liveHash: hashCredentials(pair.credsRaw), configHash: hashCredentials(pair.claudeJsonRaw), savedHash: hashCredentials(JSON.stringify(saved)) };
 }
+/**
+ * Fork: the answer is bound to the tokens and the saved generation, not to
+ * every byte of ~/.claude.json. Running Claude processes rewrite that file
+ * constantly (counters, project lists), so binding to it refused most
+ * answers given while Claude was open. The account it names is checked
+ * again at write time (snapshotIntoSlot: account-mismatch), and the
+ * snapshot stores the file as read then.
+ */
 function sameApproval(a: ProfileUpdateApproval, b: ProfileUpdateApproval): boolean {
-  return a.slug === b.slug && a.liveHash === b.liveHash && a.configHash === b.configHash && a.savedHash === b.savedHash;
+  return a.slug === b.slug && a.liveHash === b.liveHash && a.savedHash === b.savedHash;
 }
 /** Equal access/refresh tokens establish continuity. Two new opaque tokens do not. */
 function sameTokenLineage(a: string, b: string): boolean {
@@ -1196,14 +1214,18 @@ function swapUnderLocks(slug: string, target: TargetSnapshot): ProfileResult<Acc
 
   // A journal left by a switch that died blocks the sync above (the identity
   // may not match the tokens), so the live login's newest tokens may be in
-  // no slot. Carrying the journal forward is only safe when they are.
+  // no slot. Carrying the journal forward is only safe when they are. A
+  // journal that is unreadable right now or from a newer version also
+  // refuses: it may describe a switch to recover. (switchProfile has already
+  // let the recovery check remove one that no longer applies, or that is
+  // damaged beyond describing anything.)
   if (switchInProgress() && credsBefore.state === "ok" &&
       !listProfiles().some((p) => p.credentialsHash === tokenHash(credsBefore.live.raw))) {
     auditAccountEvent("switch_preflight_failed", { stage: "preflight", code: "switch-interrupted", reason: "required" });
     return {
       ok: false,
       error: "switch-interrupted",
-      detail: "An earlier account switch was interrupted, and the current login has changes that are not saved yet. Reopen the Manager panel to recover it, then switch. No account switch was made.",
+      detail: "An earlier account switch was interrupted or is still running, and the current login has changes that are not saved yet. Wait a minute and try again; if this repeats, reload the VS Code window so Manager can offer to recover it. No account switch was made.",
     };
   }
 
@@ -1222,6 +1244,20 @@ function swapUnderLocks(slug: string, target: TargetSnapshot): ProfileResult<Acc
         ok: false,
         error: "unsaved-active-account",
         detail: "Save the current account as a profile before switching so you can return to it. No account switch was made.",
+      };
+    }
+    // Fork: a sync that did nothing ("none": a read failed for a moment, or
+    // a journal blocked it) leaves a slot matched by account name holding
+    // older tokens, whose refresh token the server has most likely rotated
+    // away. Replacing the live login now would lose the only working copy.
+    const liveHash = tokenHash(credsBefore.live.raw);
+    if (outgoing.kind === "none" &&
+        !listProfiles().some((p) => p.slug === outgoingSlug && p.credentialsHash === liveHash)) {
+      auditAccountEvent("save_current_failed", { stage: "outgoing_snapshot", reason: "backend_failed" });
+      return {
+        ok: false,
+        error: "copy-failed",
+        detail: "The current account's latest login could not be saved just now, so it was not replaced. No account switch was made. Try again in a moment",
       };
     }
   }
@@ -1470,6 +1506,10 @@ export function switchProfile(slug: string): ProfileResult<SavedProfile> {
     auditAccountEvent("switch_preflight_failed", { stage: "preflight", code: "recovery-required", reason: "required" });
     return pending;
   }
+  // Let the recovery check settle a journal first: it removes one that no
+  // longer describes the live state (outside the locks, as the panel's sweep
+  // does), so only a real interrupted switch can refuse below.
+  if (switchInProgress()) findInterruptedSwitch();
 
   auditAccountEvent("target_read_started", { stage: "target_snapshot" });
   let target: TargetSnapshot;
@@ -1610,7 +1650,13 @@ export function findInterruptedSwitch(): InterruptedSwitch | null {
     }
     if (Date.now() - writtenAt < INTERRUPTED_SWITCH_MIN_AGE_MS) continue;
     const backup = readBackup(filePath, legacy);
-    if (!backup) continue;
+    if (!backup) {
+      // Fork: our own journal damaged beyond describing anything would
+      // otherwise block every save, sync and switch for good. One that is
+      // only unreadable right now, or from a newer version, is kept.
+      if (!legacy && journalIsDamaged(filePath)) removeQuietly(filePath);
+      continue;
+    }
     const verdict = judgeBackup(backup);
     if (verdict === "interrupted") {
       found = { path: filePath, legacy, writtenAt, email: emailOf(backup.previous) };
@@ -1620,6 +1666,31 @@ export function findInterruptedSwitch(): InterruptedSwitch | null {
   }
   if (!found?.legacy) removeQuietly(LEGACY_CREDENTIALS_BACKUP);
   return found;
+}
+
+/**
+ * Whether the switch journal at `filePath` is ours but damaged beyond
+ * describing any switch: not JSON, or our version without its accounts.
+ * False when it is absent, unreadable right now (busy, denied), or written
+ * by a newer version: those may still describe a switch to recover.
+ */
+function journalIsDamaged(filePath: string): boolean {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(filePath, "utf-8");
+  } catch {
+    return false;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return true;
+  }
+  if (typeof parsed !== "object" || parsed === null) return true;
+  const version = (parsed as { claudeManagerSwitch?: unknown }).claudeManagerSwitch;
+  if (typeof version === "number" && version > 1) return false;
+  return readBackup(filePath, false) === null;
 }
 
 /** Remove a reported backup, plus the credentials copy a legacy switch left beside it. */

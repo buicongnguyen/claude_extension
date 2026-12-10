@@ -10,6 +10,7 @@
  * single project entry instead of fragmenting into N look-alike "projects".
  * Sessions with no ref keep grouping by their project name exactly as before.
  */
+import { normPath } from "../../../../core/utils";
 import type { Session, WorktreeRef } from "../../types";
 
 /** Worktree-kind filter selection. "all" applies no narrowing. */
@@ -29,9 +30,14 @@ export function pathTail(p: string): string {
   );
 }
 
-/** Strip a trailing separator so two spellings of the same directory compare equal. */
+/**
+ * One spelling per directory, as the host compares them (normPath): git
+ * reports `C:/Users/...` while VS Code reports `c:\Users\...` for the same
+ * folder, so separators, a trailing separator and case are all aligned.
+ * Fork: stripping only the trailing separator never matched on Windows.
+ */
 function normDir(p: string): string {
-  return p.replace(/[/\\]+$/, "");
+  return normPath(p);
 }
 
 /**
@@ -73,6 +79,16 @@ export interface WorkspaceScope {
 export function isOtherProject(s: Session, ws: WorkspaceScope): boolean {
   if (!ws.currentProject && !ws.repoRoot) return ws.workspaceResolved;
   return s.projectKey !== ws.currentProject && !isSameRepo(s, ws.worktrees, ws.repoRoot);
+}
+
+/**
+ * Fork: true in a window with no folder open (once the workspace is known).
+ * Such a window still offers "Open project", but the explicit terminal
+ * actions (Continue task, Resume after account switch) run in the session's
+ * own folder and need no folder open, so they stay available there.
+ */
+export function isNoFolderWindow(ws: WorkspaceScope): boolean {
+  return ws.workspaceResolved && !ws.currentProject && !ws.repoRoot;
 }
 
 /**

@@ -656,6 +656,22 @@ export async function waitAndContinueSession(sessionId: string, sessions: Sessio
   }
 }
 
+/**
+ * Fork: the explicit terminal actions also run with no folder open, where
+ * nothing else has checked that the session's folder still exists (with a
+ * folder open, the session shares it or its repository, and the worktree
+ * logic handles a removed checkout). A missing folder would open a terminal
+ * that cannot start, so refuse first.
+ */
+function sessionFolderUnavailable(projectPath: string | undefined): boolean {
+  if (!projectPath) return false;
+  try {
+    return !fs.statSync(projectPath).isDirectory();
+  } catch {
+    return true;
+  }
+}
+
 /** Explicit continuation after the usage reset. Opening history alone does
  * not send a turn, and the official chat has no external submit command. */
 export async function continueStoppedTask(sessionId: string, sessions: Session[]): Promise<void> {
@@ -672,6 +688,10 @@ export async function continueStoppedTask(sessionId: string, sessions: Session[]
     if (workspace && session.projectPath && normPath(workspace) !== normPath(session.projectPath) &&
         !sharesWorkspaceRepo(session.projectPath, workspace)) {
       vscode.window.showInformationMessage("Open this session's project first, then choose Continue task there.");
+      return;
+    }
+    if (!workspace && sessionFolderUnavailable(session.projectPath)) {
+      vscode.window.showErrorMessage(`This session's folder is unavailable (${session.projectPath}). Restore it before continuing.`);
       return;
     }
     const choice = await vscode.window.showWarningMessage(
@@ -702,6 +722,10 @@ export async function resumeAfterAccountSwitch(sessionId: string, sessions: Sess
     if (workspace && session.projectPath && normPath(workspace) !== normPath(session.projectPath) &&
         !sharesWorkspaceRepo(session.projectPath, workspace)) {
       vscode.window.showInformationMessage("Open this session's project first, then choose Resume after account switch there.");
+      return;
+    }
+    if (!workspace && sessionFolderUnavailable(session.projectPath)) {
+      vscode.window.showErrorMessage(`This session's folder is unavailable (${session.projectPath}). Restore it before resuming.`);
       return;
     }
     const choice = await vscode.window.showWarningMessage(
@@ -759,11 +783,13 @@ export async function createWorktreeForSession(
 
   // Recover the repo root from Claude's worktree convention. Anything not under
   // `.claude/worktrees/` we refuse: recreating an arbitrary user worktree is
-  // out of scope and its intended layout is unknown. normPath aligns Windows
-  // separators before the marker search.
+  // out of scope and its intended layout is unknown. Separators are aligned
+  // before the marker search, but the path keeps its case: normPath would
+  // lowercase it, so a Linux repo with capitals looked missing and Windows
+  // recreated the worktree under a different spelling than the session's.
   const marker = "/.claude/worktrees/";
-  const norm = normPath(wtPath);
-  const idx = norm.indexOf(marker);
+  const norm = (wtPath ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+  const idx = norm.toLowerCase().indexOf(marker);
   if (!wtPath || idx === -1) {
     vscode.window.showErrorMessage(
       "This session's folder isn't a Claude-created worktree, so it can't be recreated automatically.",
