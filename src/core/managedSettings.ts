@@ -63,7 +63,9 @@ export function managedSettingsDir(platform: NodeJS.Platform = process.platform)
 
 /** The base policy file inside {@link managedSettingsDir}. */
 export function managedSettingsPath(platform: NodeJS.Platform = process.platform): string {
-  return path.join(managedSettingsDir(platform), "managed-settings.json");
+  // The named platform's separator, not the host's.
+  const join = platform === "win32" ? path.win32.join : path.posix.join;
+  return join(managedSettingsDir(platform), "managed-settings.json");
 }
 
 /** One policy source as read: its settings (null when it holds none), where, and problems. */

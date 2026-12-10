@@ -24,7 +24,8 @@ import { handleCheckpointsMessage, type CheckpointsHostContext } from "../messag
 import { hashFilePath } from "../parser";
 
 const SESSION = "09285b5a-1542-4940-b2a8-ef73977f6fe1";
-const FILE = "/proj/src/a.ts";
+// Absolute on the host platform (on Windows, with a drive), as Claude Code writes it.
+const FILE = path.resolve("/proj/src/a.ts");
 const TRANSCRIPTS = path.join(ROOT, "projects");
 
 let posted: Array<Record<string, unknown>>;
@@ -141,7 +142,7 @@ describe("handleCheckpointsMessage — getCheckpoints", () => {
               backupFileName: `${hash}@v1`,
               version: 1,
               backupTime: "2026-09-11T19:02:13.560Z",
-              realParentDir: "/proj/src",
+              realParentDir: path.dirname(FILE),
             },
           },
         },

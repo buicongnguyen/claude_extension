@@ -38,6 +38,13 @@ const OTHER_SESSION = "0bc64250-c3a3-4936-a32e-2a261f3f49a0";
 /** Where this test's transcripts live (outside the history tree, as in reality). */
 const TRANSCRIPTS = path.join(ROOT, "projects");
 
+/**
+ * A POSIX-style fixture path as the host's absolute path: itself on macOS and
+ * Linux, `C:\repo\src` on Windows. Claude Code records and hashes native
+ * paths, so a Windows transcript names files that way.
+ */
+const abs = (posixPath: string): string => path.resolve(posixPath);
+
 function setup(): void {
   fs.rmSync(ROOT, { recursive: true, force: true });
   fs.mkdirSync(FILE_HISTORY_DIR, { recursive: true });
@@ -312,16 +319,14 @@ describe("scanBackupRecords", () => {
 describe("resolveTrackedPath", () => {
   it("joins a workspace-relative key onto realParentDir", () => {
     // The dominant real shape: 60,033 of 67,390 records key by a relative path.
+    const dir = abs("/repo/packages/web-shared/src/domain/repositories");
     expect(
-      resolveTrackedPath(
-        "packages/web-shared/src/domain/repositories/user.repository.ts",
-        "/repo/packages/web-shared/src/domain/repositories",
-      ),
-    ).toBe("/repo/packages/web-shared/src/domain/repositories/user.repository.ts");
+      resolveTrackedPath("packages/web-shared/src/domain/repositories/user.repository.ts", dir),
+    ).toBe(path.join(dir, "user.repository.ts"));
   });
 
   it("agrees with an absolute key, whose realParentDir is its own dirname", () => {
-    expect(resolveTrackedPath("/repo/src/a.ts", "/repo/src")).toBe("/repo/src/a.ts");
+    expect(resolveTrackedPath(abs("/repo/src/a.ts"), abs("/repo/src"))).toBe(abs("/repo/src/a.ts"));
   });
 
   it("falls back to an absolute key when realParentDir is unusable", () => {
@@ -335,8 +340,8 @@ describe("resolveTrackedPath", () => {
 
   it("collapses a traversing key into realParentDir rather than above it", () => {
     // basename() is the guard: the key cannot climb out of realParentDir.
-    expect(resolveTrackedPath("../../../etc/passwd", "/repo/src")).toBe(
-      "/repo/src/passwd",
+    expect(resolveTrackedPath("../../../etc/passwd", abs("/repo/src"))).toBe(
+      abs("/repo/src/passwd"),
     );
   });
 
@@ -353,18 +358,20 @@ describe("resolveTrackedPath", () => {
 describe("foldBackupRecords", () => {
   // Blob names must be the real sha256 prefix of the resolved path — the fold
   // drops a record whose hash disagrees, because diff/restore re-derive it.
-  const A = "/repo/src/a.ts";
-  const B = "/repo/docs/d.md";
+  const SRC = abs("/repo/src");
+  const DOCS = abs("/repo/docs");
+  const A = path.join(SRC, "a.ts");
+  const B = path.join(DOCS, "d.md");
   const hashA = hashFilePath(A);
   const hashB = hashFilePath(B);
 
   it("unions records across lines and keeps one entry per version", () => {
     const folded = foldBackupRecords([
-      { [A]: { backupFileName: `${hashA}@v1`, version: 1, backupTime: "t1", realParentDir: "/repo/src" } },
+      { [A]: { backupFileName: `${hashA}@v1`, version: 1, backupTime: "t1", realParentDir: SRC } },
       {},
-      { [A]: { backupFileName: `${hashA}@v1`, version: 1, backupTime: "t1", realParentDir: "/repo/src" } },
-      { [A]: { backupFileName: `${hashA}@v2`, version: 2, backupTime: "t2", realParentDir: "/repo/src" } },
-      { [B]: { backupFileName: `${hashB}@v1`, version: 1, backupTime: "t3", realParentDir: "/repo/docs" } },
+      { [A]: { backupFileName: `${hashA}@v1`, version: 1, backupTime: "t1", realParentDir: SRC } },
+      { [A]: { backupFileName: `${hashA}@v2`, version: 2, backupTime: "t2", realParentDir: SRC } },
+      { [B]: { backupFileName: `${hashB}@v1`, version: 1, backupTime: "t3", realParentDir: DOCS } },
     ]);
 
     expect([...folded.keys()].sort()).toEqual([B, A]);
@@ -373,14 +380,14 @@ describe("foldBackupRecords", () => {
     expect(a?.latestVersion).toBe(2);
     expect(a?.latestBackupTime).toBe("t2");
     expect(a?.name).toBe("a.ts");
-    expect(a?.dir).toBe("/repo/src");
+    expect(a?.dir).toBe(SRC);
     expect(a?.pathHash).toBe(hashA);
   });
 
   it("folds workspace-relative keys under their absolute path", () => {
     const folded = foldBackupRecords([
-      { "src/a.ts": { backupFileName: `${hashA}@v1`, version: 1, realParentDir: "/repo/src" } },
-      { [A]: { backupFileName: `${hashA}@v2`, version: 2, realParentDir: "/repo/src" } },
+      { "src/a.ts": { backupFileName: `${hashA}@v1`, version: 1, realParentDir: SRC } },
+      { [A]: { backupFileName: `${hashA}@v2`, version: 2, realParentDir: SRC } },
     ]);
     // The same file under both key shapes folds into ONE entry.
     expect([...folded.keys()]).toEqual([A]);
@@ -389,8 +396,8 @@ describe("foldBackupRecords", () => {
 
   it("keeps the highest version as latest even when lines arrive out of order", () => {
     const folded = foldBackupRecords([
-      { [A]: { backupFileName: `${hashA}@v5`, version: 5, backupTime: "t5", realParentDir: "/repo/src" } },
-      { [A]: { backupFileName: `${hashA}@v2`, version: 2, backupTime: "t2", realParentDir: "/repo/src" } },
+      { [A]: { backupFileName: `${hashA}@v5`, version: 5, backupTime: "t5", realParentDir: SRC } },
+      { [A]: { backupFileName: `${hashA}@v2`, version: 2, backupTime: "t2", realParentDir: SRC } },
     ]);
     expect(folded.get(A)?.latestVersion).toBe(5);
     expect(folded.get(A)?.latestBackupTime).toBe("t5");
@@ -400,7 +407,7 @@ describe("foldBackupRecords", () => {
 
   it("trusts the filename's version over a disagreeing version field", () => {
     const folded = foldBackupRecords([
-      { [A]: { backupFileName: `${hashA}@v7`, version: 1, realParentDir: "/repo/src" } },
+      { [A]: { backupFileName: `${hashA}@v7`, version: 1, realParentDir: SRC } },
     ]);
     expect(folded.get(A)?.versions[0].version).toBe(7);
   });
@@ -413,16 +420,16 @@ describe("foldBackupRecords", () => {
     // 19,704 of 67,390 real records carry backupFileName: null. There is no
     // blob behind them, so they are not versions.
     const folded = foldBackupRecords([
-      { [A]: { backupFileName: null, version: 0, realParentDir: "/repo/src" } },
-      { [A]: { backupFileName: `${hashA}@v1`, version: 1, realParentDir: "/repo/src" } },
+      { [A]: { backupFileName: null, version: 0, realParentDir: SRC } },
+      { [A]: { backupFileName: `${hashA}@v1`, version: 1, realParentDir: SRC } },
     ]);
     expect(folded.get(A)?.versions.map((v) => v.version)).toEqual([1]);
   });
 
   it("drops a record whose backupFileName traverses", () => {
     const folded = foldBackupRecords([
-      { [A]: { backupFileName: "../../../../etc/passwd", version: 1, realParentDir: "/repo/src" } },
-      { [B]: { backupFileName: "/etc/shadow", version: 1, realParentDir: "/repo/docs" } },
+      { [A]: { backupFileName: "../../../../etc/passwd", version: 1, realParentDir: SRC } },
+      { [B]: { backupFileName: "/etc/shadow", version: 1, realParentDir: DOCS } },
     ]);
     expect(folded.size).toBe(0);
   });
@@ -439,8 +446,8 @@ describe("foldBackupRecords", () => {
 
   it("drops a later record that re-points an existing file at another blob", () => {
     const folded = foldBackupRecords([
-      { [A]: { backupFileName: `${hashA}@v1`, version: 1, realParentDir: "/repo/src" } },
-      { [A]: { backupFileName: `${hashB}@v2`, version: 2, realParentDir: "/repo/src" } },
+      { [A]: { backupFileName: `${hashA}@v1`, version: 1, realParentDir: SRC } },
+      { [A]: { backupFileName: `${hashB}@v2`, version: 2, realParentDir: SRC } },
     ]);
     expect(folded.get(A)?.versions.map((v) => v.version)).toEqual([1]);
   });
@@ -453,13 +460,13 @@ describe("foldBackupRecords", () => {
 
   it("drops a record with no backupFileName at all", () => {
     expect(
-      foldBackupRecords([{ [A]: { version: 1, realParentDir: "/repo/src" } }]).size,
+      foldBackupRecords([{ [A]: { version: 1, realParentDir: SRC } }]).size,
     ).toBe(0);
   });
 
   it("leaves availability false — that is the blob index's job", () => {
     const folded = foldBackupRecords([
-      { [A]: { backupFileName: `${hashA}@v1`, version: 1, realParentDir: "/repo/src" } },
+      { [A]: { backupFileName: `${hashA}@v1`, version: 1, realParentDir: SRC } },
     ]);
     expect(folded.get(A)?.versions[0].available).toBe(false);
     expect(folded.get(A)?.availableCount).toBe(0);
@@ -600,7 +607,8 @@ describe("parseSessionCheckpoints", () => {
     // Contract test. Mirrors a verbatim record from ~/.claude/projects: the key
     // is workspace-relative, realParentDir carries the absolute directory, and
     // a tracked-but-unbacked file rides along with backupFileName: null.
-    const real = "/Users/v/repo/packages/web-shared/src/domain/user.repository.ts";
+    const domain = abs("/Users/v/repo/packages/web-shared/src/domain");
+    const real = path.join(domain, "user.repository.ts");
     const realHash = hashFilePath(real);
     writeBlob(SESSION, `${realHash}@v2`, "export interface UserRepository {}\n");
     const transcript = writeTranscript(SESSION, [
@@ -610,13 +618,13 @@ describe("parseSessionCheckpoints", () => {
           backupFileName: `${realHash}@v2`,
           version: 2,
           backupTime: "2026-09-09T08:45:43.924Z",
-          realParentDir: "/Users/v/repo/packages/web-shared/src/domain",
+          realParentDir: domain,
         },
         "packages/web-shared/src/domain/brand-new.ts": {
           backupFileName: null,
           version: 0,
           backupTime: "2026-09-09T08:45:43.924Z",
-          realParentDir: "/Users/v/repo/packages/web-shared/src/domain",
+          realParentDir: domain,
         },
       }),
     ]);
@@ -624,7 +632,7 @@ describe("parseSessionCheckpoints", () => {
     const result = parseSessionCheckpoints(SESSION, transcript);
     expect(result.files.map((f) => f.path)).toEqual([real]);
     expect(result.files[0].name).toBe("user.repository.ts");
-    expect(result.files[0].dir).toBe("/Users/v/repo/packages/web-shared/src/domain");
+    expect(result.files[0].dir).toBe(domain);
     expect(result.files[0].versions).toHaveLength(1);
     expect(result.files[0].versions[0].available).toBe(true);
     expect(result.orphanCount).toBe(0);
@@ -634,8 +642,8 @@ describe("parseSessionCheckpoints", () => {
     // Contract tests. Each mirrors the real record shapes: the delta's
     // trackingPath is workspace-relative like a snapshot key, it records v1 (all
     // 764 real deltas did), and later snapshots carry v2+ without re-stating it.
-    const REAL = "/Users/v/repo/src/lib/format.ts";
-    const DIR = "/Users/v/repo/src/lib";
+    const DIR = abs("/Users/v/repo/src/lib");
+    const REAL = path.join(DIR, "format.ts");
     const realHash = hashFilePath(REAL);
     const SNAPSHOT_ID = "1204e5f4-9883-437e-b3dd-77dadc1c10e2";
 

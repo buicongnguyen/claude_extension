@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import * as path from "path";
 import { __internals } from "../runner";
 
 const {
@@ -89,16 +90,19 @@ describe("findExpiresAt", () => {
 
 describe("homeRelative", () => {
   const { homeRelative } = __internals;
-  const home = "/Users/me";
+  // Native separators: on Windows the label reads ~\.claude.
+  const home = path.join(path.sep, "Users", "me");
+  const sep = path.sep;
 
   it("names paths under the home folder with ~, as the default labels read", () => {
-    expect(homeRelative("/Users/me/.claude", home)).toBe("~/.claude");
-    expect(homeRelative("/Users/me/.claude.json", home)).toBe("~/.claude.json");
-    expect(homeRelative("/Users/me", home)).toBe("~");
+    expect(homeRelative(path.join(home, ".claude"), home)).toBe(`~${sep}.claude`);
+    expect(homeRelative(path.join(home, ".claude.json"), home)).toBe(`~${sep}.claude.json`);
+    expect(homeRelative(home, home)).toBe("~");
   });
 
   it("leaves a config dir outside home, or a lookalike prefix, as is", () => {
     expect(homeRelative("/work/claude/.claude.json", home)).toBe("/work/claude/.claude.json");
-    expect(homeRelative("/Users/meg/.claude", home)).toBe("/Users/meg/.claude");
+    const lookalike = path.join(path.sep, "Users", "meg", ".claude");
+    expect(homeRelative(lookalike, home)).toBe(lookalike);
   });
 });

@@ -13,7 +13,7 @@ import {
   sameClaudeEnv,
 } from "../claudeHome";
 
-const home = path.join(path.sep, "Users", "me");
+const home = path.resolve(path.sep, "Users", "me");
 
 /** The suffix Claude Code 2.1.287 derives: `-` + sha256(dir)[0..8]. */
 function cliHash(dir: string): string {
@@ -103,19 +103,19 @@ describe("paths", () => {
   });
 
   it("a custom dir holds .claude.json inside it, not beside it", () => {
-    const env = { CLAUDE_CONFIG_DIR: path.join(path.sep, "work", "claude") };
-    expect(claudeConfigDir(env, home)).toBe(path.join(path.sep, "work", "claude"));
-    expect(claudeGlobalConfigFile(env, home)).toBe(path.join(path.sep, "work", "claude", ".claude.json"));
+    const env = { CLAUDE_CONFIG_DIR: path.resolve(path.sep, "work", "claude") };
+    expect(claudeConfigDir(env, home)).toBe(path.resolve(path.sep, "work", "claude"));
+    expect(claudeGlobalConfigFile(env, home)).toBe(path.resolve(path.sep, "work", "claude", ".claude.json"));
   });
 
   it("drops a trailing separator from the custom dir", () => {
-    const dir = path.join(path.sep, "work", "claude");
+    const dir = path.resolve(path.sep, "work", "claude");
     expect(claudeConfigDir({ CLAUDE_CONFIG_DIR: dir + path.sep }, home)).toBe(dir);
   });
 
   it("secure storage follows its own variable, empty meaning ~/.claude", () => {
-    const dir = path.join(path.sep, "work", "claude");
-    const secure = path.join(path.sep, "vault");
+    const dir = path.resolve(path.sep, "work", "claude");
+    const secure = path.resolve(path.sep, "vault");
     expect(claudeSecureStorageDir({ CLAUDE_CONFIG_DIR: dir }, home)).toBe(dir);
     expect(
       claudeSecureStorageDir({ CLAUDE_CONFIG_DIR: dir, CLAUDE_SECURESTORAGE_CONFIG_DIR: secure }, home),

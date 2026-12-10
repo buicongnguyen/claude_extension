@@ -13,6 +13,9 @@ import { claudeCwd, claudeProjectKey } from "../projectKey";
  */
 let root: string;
 
+/** The key spelling for a path: on Windows the CLI writes forward slashes. */
+const key = (p: string): string => (process.platform === "win32" ? p.replace(/\\/g, "/") : p);
+
 beforeEach(() => {
   root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mcp-project-key-")));
 });
@@ -53,29 +56,29 @@ describe("claudeProjectKey", () => {
     fs.mkdirSync(dir);
     const link = path.join(root, "plain-link");
     fs.symlinkSync(dir, link);
-    expect(claudeProjectKey(dir)).toBe(dir);
-    expect(claudeProjectKey(link)).toBe(dir);
+    expect(claudeProjectKey(dir)).toBe(key(dir));
+    expect(claudeProjectKey(link)).toBe(key(dir));
   });
 
   it("keys a subfolder of a repo by the repo root", () => {
     const repo = path.join(root, "repo");
     fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
     fs.mkdirSync(path.join(repo, "packages", "app"), { recursive: true });
-    expect(claudeProjectKey(path.join(repo, "packages", "app"))).toBe(repo);
-    expect(claudeProjectKey(repo)).toBe(repo);
+    expect(claudeProjectKey(path.join(repo, "packages", "app"))).toBe(key(repo));
+    expect(claudeProjectKey(repo)).toBe(key(repo));
   });
 
   it("keys a linked worktree, and folders inside it, by the main checkout", () => {
     const { main, wt } = repoWithWorktree();
     fs.mkdirSync(path.join(wt, "src"));
-    expect(claudeProjectKey(wt)).toBe(main);
-    expect(claudeProjectKey(path.join(wt, "src"))).toBe(main);
+    expect(claudeProjectKey(wt)).toBe(key(main));
+    expect(claudeProjectKey(path.join(wt, "src"))).toBe(key(main));
   });
 
   it("keeps a worktree on its own key when its back-link names another checkout", () => {
     const { wt } = repoWithWorktree();
     write(path.join(root, "main", ".git", "worktrees", "wt", "gitdir"), "/somewhere/else/.git\n");
-    expect(claudeProjectKey(wt)).toBe(wt);
+    expect(claudeProjectKey(wt)).toBe(key(wt));
   });
 
   it("keeps a submodule on its own key (its gitdir is not a worktree admin dir)", () => {
@@ -84,7 +87,7 @@ describe("claudeProjectKey", () => {
     const modules = path.join(sup, ".git", "modules", "lib");
     fs.mkdirSync(modules, { recursive: true });
     write(path.join(sub, ".git"), `gitdir: ${modules}\n`);
-    expect(claudeProjectKey(sub)).toBe(sub);
+    expect(claudeProjectKey(sub)).toBe(key(sub));
   });
 
   it("keys a worktree of a bare repository by the bare repository itself", () => {
@@ -94,7 +97,7 @@ describe("claudeProjectKey", () => {
     write(path.join(admin, "commondir"), "../..\n");
     write(path.join(admin, "gitdir"), `${path.join(wt, ".git")}\n`);
     write(path.join(wt, ".git"), `gitdir: ${admin}\n`);
-    expect(claudeProjectKey(wt)).toBe(bare);
+    expect(claudeProjectKey(wt)).toBe(key(bare));
   });
 
   it("NFC-normalises the key, as the CLI normalises its cwd", () => {
@@ -107,6 +110,6 @@ describe("claudeProjectKey", () => {
 
   it("falls back to the resolved path for a folder that does not exist", () => {
     const missing = path.join(root, "gone", "..", "missing");
-    expect(claudeProjectKey(missing)).toBe(path.join(root, "missing"));
+    expect(claudeProjectKey(missing)).toBe(key(path.join(root, "missing")));
   });
 });

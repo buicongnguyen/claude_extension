@@ -1,7 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as path from "path";
 import * as vscode from "vscode";
 import { _fireConfigChange, _resetListeners } from "../../__mocks__/vscode";
 import { hostClaudeEnv, watchClaudeConfigDirSetting } from "../claudeConfigDir";
+
+// The setting only takes an absolute dir, and on Windows that needs a drive.
+const ABS_SETTING = path.resolve(path.sep, "from-setting");
+const ABS_NEW = path.resolve(path.sep, "new");
+const ABS_SAME = path.resolve(path.sep, "same");
 
 /** Stand in for the user's `claudeCode.environmentVariables` value. */
 function setEnvSetting(value: unknown): void {
@@ -39,14 +45,14 @@ describe("hostClaudeEnv", () => {
 
   it("lets the official extension's setting override it, as its own spawn does", () => {
     process.env.CLAUDE_CONFIG_DIR = "/from-env";
-    setEnvSetting([{ name: "CLAUDE_CONFIG_DIR", value: "/from-setting" }]);
-    expect(hostClaudeEnv()).toEqual({ CLAUDE_CONFIG_DIR: "/from-setting" });
+    setEnvSetting([{ name: "CLAUDE_CONFIG_DIR", value: ABS_SETTING }]);
+    expect(hostClaudeEnv()).toEqual({ CLAUDE_CONFIG_DIR: ABS_SETTING });
   });
 });
 
 describe("watchClaudeConfigDirSetting", () => {
   it("offers a reload when the setting moves the config dir, and reloads on accept", async () => {
-    setEnvSetting([{ name: "CLAUDE_CONFIG_DIR", value: "/new" }]);
+    setEnvSetting([{ name: "CLAUDE_CONFIG_DIR", value: ABS_NEW }]);
     const ask = vi.spyOn(vscode.window, "showInformationMessage").mockResolvedValue(
       "Reload Window" as never,
     );
@@ -59,7 +65,7 @@ describe("watchClaudeConfigDirSetting", () => {
   });
 
   it("does not reload when the prompt is dismissed", async () => {
-    setEnvSetting([{ name: "CLAUDE_CONFIG_DIR", value: "/new" }]);
+    setEnvSetting([{ name: "CLAUDE_CONFIG_DIR", value: ABS_NEW }]);
     vi.spyOn(vscode.window, "showInformationMessage").mockResolvedValue(undefined as never);
     const run = vi.spyOn(vscode.commands, "executeCommand");
     watchClaudeConfigDirSetting({});
@@ -70,18 +76,18 @@ describe("watchClaudeConfigDirSetting", () => {
 
   it("stays quiet when an edit leaves the config dir where it was", async () => {
     setEnvSetting([
-      { name: "CLAUDE_CONFIG_DIR", value: "/same" },
+      { name: "CLAUDE_CONFIG_DIR", value: ABS_SAME },
       { name: "UNRELATED", value: "1" },
     ]);
     const ask = vi.spyOn(vscode.window, "showInformationMessage");
-    watchClaudeConfigDirSetting({ CLAUDE_CONFIG_DIR: "/same" });
+    watchClaudeConfigDirSetting({ CLAUDE_CONFIG_DIR: ABS_SAME });
     _fireConfigChange("claudeCode.environmentVariables");
     await settle();
     expect(ask).not.toHaveBeenCalled();
   });
 
   it("ignores other settings", async () => {
-    setEnvSetting([{ name: "CLAUDE_CONFIG_DIR", value: "/new" }]);
+    setEnvSetting([{ name: "CLAUDE_CONFIG_DIR", value: ABS_NEW }]);
     const ask = vi.spyOn(vscode.window, "showInformationMessage");
     watchClaudeConfigDirSetting({});
     _fireConfigChange("claudeCode.preferredLocation");

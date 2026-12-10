@@ -513,10 +513,23 @@ describe("loadMemoryStore", () => {
 });
 
 describe("decodeProjectLabel", () => {
-  /** Build the slug Claude Code would write for an absolute path. */
+  /**
+   * Build the slug Claude Code would write for an existing directory: every
+   * character but [A-Za-z0-9] becomes `-` (`C:\Users` is `C--Users`). The
+   * real path, so a Windows 8.3 temp dir (`RUNNER~1` on CI) reads as the
+   * long names the walk lists.
+   */
   function slugFor(absolute: string): string {
-    return absolute.split(path.sep).join("-");
+    return fs.realpathSync.native(absolute).replace(/[^a-zA-Z0-9]/g, "-");
   }
+
+  it("recovers a folder name the slug spells with dashes for `_` and `.`", () => {
+    const dir = path.join(ROOT, "decode", "game_v2.final");
+    fs.mkdirSync(dir, { recursive: true });
+    // A sibling that matches a shorter join is backed out of, not returned.
+    fs.mkdirSync(path.join(ROOT, "decode", "game"), { recursive: true });
+    expect(decodeProjectLabel(slugFor(dir))).toBe("game_v2.final");
+  });
 
   it("recovers a folder name containing dashes", () => {
     // The lossy case the greedy walk exists for: `claude-code-manager` and

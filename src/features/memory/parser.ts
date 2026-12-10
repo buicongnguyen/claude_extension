@@ -419,42 +419,71 @@ export function memoryRoot(): string {
 }
 
 /**
+ * Directory listings keyed by path (null when unreadable), indexed by each
+ * name's slug form. One load shares it: projects sit under the same few
+ * ancestors, and a big one (a temp folder) is then listed once, not once
+ * per project.
+ */
+export type DirListings = Map<string, Map<string, string[]> | null>;
+
+/**
  * Best-effort human label for a project slug.
  *
- * The slug is an absolute path with its separators replaced by `-`, which is
- * lossy: `-Users-me-claude-code-manager` could be `.../claude/code/manager` or
+ * The slug is an absolute path with every character but `[A-Za-z0-9]`
+ * replaced by `-` (separators, `.`, `_`, spaces, and on Windows the drive's
+ * colon: `C:\Users\me` is `C--Users-me`), which is lossy:
+ * `-Users-me-claude-code-manager` could be `.../claude/code/manager` or
  * `.../claude-code-manager`. Rather than guess, we walk the segments against
- * the real filesystem, taking the shortest join that exists at each step, and
- * return the final component. When the project directory is gone — a deleted
- * repo whose memories outlived it — there is nothing to walk and the slug
- * itself is the honest label.
+ * the real filesystem, matching each directory's name in that same form,
+ * trying the shortest join first and backing out of a branch that leads
+ * nowhere, and return the deepest directory reached. When the project
+ * directory is gone — a deleted repo whose memories outlived it — there is
+ * nothing to walk and the slug itself is the honest label.
  */
-export function decodeProjectLabel(slug: string): string {
-  const segments = slug.replace(/^-/, "").split("-");
-  let current: string = path.sep;
-  let last = "";
-  let i = 0;
-  while (i < segments.length) {
-    let matched = false;
-    let candidate = "";
-    for (let take = 1; i + take <= segments.length; take++) {
-      candidate = segments.slice(i, i + take).join("-");
-      const next = path.join(current, candidate);
+export function decodeProjectLabel(slug: string, listings: DirListings = new Map()): string {
+  // Windows and macOS file systems ignore case, so the walk does too there.
+  const form = (s: string): string => {
+    const f = s.replace(/[^a-zA-Z0-9]/g, "-");
+    return process.platform === "linux" ? f : f.toLowerCase();
+  };
+  const drive = process.platform === "win32" ? /^([A-Za-z])--/.exec(slug) : null;
+  const segments = (drive ? slug.slice(3) : slug.replace(/^-/, "")).split("-");
+
+  /** Deepest directory below `dir` that spells segments[i..]; `end` is how far it got. */
+  const walk = (dir: string, i: number): { name: string; end: number } => {
+    let best = { name: "", end: i };
+    let byForm = listings.get(dir);
+    if (byForm === undefined) {
+      byForm = new Map<string, string[]>();
       try {
-        if (fs.statSync(next).isDirectory()) {
-          current = next;
-          last = candidate;
-          i += take;
-          matched = true;
-          break;
+        for (const name of fs.readdirSync(dir)) {
+          byForm.set(form(name), [...(byForm.get(form(name)) ?? []), name]);
         }
       } catch {
-        // Not a directory at this depth — try one more segment.
+        byForm = null;
+      }
+      listings.set(dir, byForm);
+    }
+    if (byForm === null) return best;
+    for (let take = 1; i + take <= segments.length; take++) {
+      for (const name of byForm.get(form(segments.slice(i, i + take).join("-"))) ?? []) {
+        const next = path.join(dir, name);
+        try {
+          if (!fs.statSync(next).isDirectory()) continue;
+        } catch {
+          continue;
+        }
+        const below = walk(next, i + take);
+        const found = below.name === "" ? { name, end: i + take } : below;
+        if (found.end > best.end) best = found;
+        if (best.end === segments.length) return best;
       }
     }
-    if (!matched) return last === "" ? slug : last;
-  }
-  return last === "" ? slug : last;
+    return best;
+  };
+
+  const { name } = walk(drive ? `${drive[1]}:${path.sep}` : path.sep, 0);
+  return name === "" ? slug : name;
 }
 
 /** Parse one memory file into a record, or `null` when it cannot be read. */
@@ -496,7 +525,7 @@ function buildMemory(project: string, dir: string, fileName: string): MemoryFile
  * whose `memory/` folder exists but is empty — real on this machine — is not
  * worth a row.
  */
-export function buildProject(slug: string, dir: string): MemoryProject | null {
+export function buildProject(slug: string, dir: string, listings?: DirListings): MemoryProject | null {
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -529,7 +558,7 @@ export function buildProject(slug: string, dir: string): MemoryProject | null {
 
   return {
     slug,
-    label: decodeProjectLabel(slug),
+    label: decodeProjectLabel(slug, listings),
     dir,
     memories,
     index,
@@ -585,9 +614,10 @@ export function loadMemoryStore(): MemoryStore {
   }
 
   const projects: MemoryProject[] = [];
+  const listings: DirListings = new Map();
   for (const entry of entries) {
     if (!entry.isDirectory() || !isSafeSegment(entry.name)) continue;
-    const project = buildProject(entry.name, path.join(root, entry.name, MEMORY_DIR_NAME));
+    const project = buildProject(entry.name, path.join(root, entry.name, MEMORY_DIR_NAME), listings);
     if (project !== null) projects.push(project);
   }
 

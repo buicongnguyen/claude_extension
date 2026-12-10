@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as path from "path";
 import * as vscode from "vscode";
 import { createEntry } from "../entry";
 
 type MainModule = typeof import("../extension");
 
 const slot = Symbol.for("claudeManager.claudeEnv");
+// Absolute on every platform: on Windows the setting needs a drive.
+const WORK_DIR = path.resolve(path.sep, "work", "claude");
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -15,7 +18,7 @@ describe("createEntry", () => {
   it("publishes the resolved config dir before loading the main bundle", () => {
     vi.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
       get: (key: string) =>
-        key === "environmentVariables" ? [{ name: "CLAUDE_CONFIG_DIR", value: "/work/claude" }] : undefined,
+        key === "environmentVariables" ? [{ name: "CLAUDE_CONFIG_DIR", value: WORK_DIR }] : undefined,
     } as unknown as ReturnType<typeof vscode.workspace.getConfiguration>);
     const seenAtLoad: unknown[] = [];
     const activate = vi.fn();
@@ -27,7 +30,7 @@ describe("createEntry", () => {
 
     entry.activate(context);
 
-    expect(seenAtLoad).toEqual([{ CLAUDE_CONFIG_DIR: "/work/claude" }]);
+    expect(seenAtLoad).toEqual([{ CLAUDE_CONFIG_DIR: WORK_DIR }]);
     expect(activate).toHaveBeenCalledWith(context);
   });
 

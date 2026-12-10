@@ -16,8 +16,8 @@ import {
   startNowTicker,
 } from "../shared/model";
 import { noteAck } from "../shared/model/hostBusy";
-import { Root } from "./Root";
 import { installCrashSurface } from "./crashSurface";
+import { Root } from "./Root";
 import { installViewportGuard } from "./viewportGuard";
 
 declare function acquireVsCodeApi(): {

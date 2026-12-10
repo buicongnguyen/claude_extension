@@ -1051,7 +1051,11 @@ describe("toggle writes across settings.local.json and ~/.claude.json", () => {
     expect(fs.readFileSync(claudeJson, "utf-8")).toBe(config);
   }, 15_000);
 
-  it("puts the /mcp switch back when settings.local.json cannot be written", () => {
+  // A read-only directory cannot be made on Windows (chmod ignores a
+  // directory's mode there), and root writes into one anyway.
+  const cannotLockDir = process.platform === "win32" || process.getuid?.() === 0;
+
+  it.skipIf(cannotLockDir)("puts the /mcp switch back when settings.local.json cannot be written", () => {
     const key = setup();
     // A read-only .claude dir lets the read succeed but fails the atomic
     // write, after ~/.claude.json was already cleared.

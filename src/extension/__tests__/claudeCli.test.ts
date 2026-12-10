@@ -59,11 +59,11 @@ describe("claudeCli", () => {
     officialExtension(true);
     touch(path.join(extDir, "resources", "native-binary", EXE));
 
-    touch(path.join(tmp.home, ".local", "bin", "claude"));
+    touch(path.join(tmp.home, ".local", "bin", EXE));
     expect(claudeCli()).toBe("claude");
 
     fs.rmSync(path.join(tmp.home, ".local"), { recursive: true });
-    touch(path.join(tmp.claudeDir, "local", "claude"));
+    touch(path.join(tmp.claudeDir, "local", EXE));
     expect(claudeCli()).toBe("claude");
   });
 

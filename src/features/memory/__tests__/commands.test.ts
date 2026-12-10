@@ -164,11 +164,12 @@ describe("deleteMemory", () => {
     expect(fs.existsSync(OUTSIDE)).toBe(true);
   });
 
-  // Root ignores directory permissions, so the failure below cannot be
-  // provoked there. Skipping beats a test that silently asserts nothing.
+  // Root ignores directory permissions, and Windows ignores a directory's
+  // mode bits, so the failure below cannot be provoked there. Skipping beats
+  // a test that silently asserts nothing.
   const asRoot = typeof process.getuid === "function" && process.getuid() === 0;
 
-  it.skipIf(asRoot)("reports a failed delete instead of throwing", async () => {
+  it.skipIf(asRoot || process.platform === "win32")("reports a failed delete instead of throwing", async () => {
     vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Delete" as never);
     const err = vi.spyOn(vscode.window, "showErrorMessage").mockResolvedValue(undefined as never);
     // Removing write permission from the PARENT directory is what makes

@@ -290,7 +290,9 @@ describe("searchIndex", () => {
     // The oldest 500 (s0000..s0499) were evicted — no content remains.
     expect(await searchContent("token-s0000")).toEqual([]);
     expect(await searchContent("token-s0499")).toEqual([]);
-  });
+    // 2500 stat + open + read rounds: ~1 s alone on Windows, several under a
+    // full parallel run, so the 5 s default is too tight for it.
+  }, 30_000);
 
   it("clearIndex drops every entry so a stale id no longer matches", async () => {
     const file = writeJsonl("clr.jsonl", [

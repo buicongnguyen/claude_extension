@@ -7,7 +7,12 @@ import { describeReadRefusal, readJsonObjectForWrite, writeFileAtomic } from "..
 // realpath: on macOS os.tmpdir() is itself behind the /var → /private/var
 // link, and writeFileAtomic places its temp file beside the REAL target.
 const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "csm-atomic-"));
-const tmpOf = (p: string): string => `${p}.${process.pid}.csm-tmp`;
+/** Temp files writeFileAtomic left next to `p` (named `<file>.csm-tmp-<uuid>`). */
+const leftoverTemps = (p: string): string[] => {
+  const dir = path.dirname(p);
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir).filter((n) => n.startsWith(`${path.basename(p)}.csm-tmp`));
+};
 /** A target inside the per-suite temp root (emptied after each test). */
 const tmpTarget = (name: string): string => path.join(root, name);
 
@@ -47,7 +52,8 @@ describe("writeFileAtomic", () => {
   it("throws and cleans the temp file when the target dir is missing", () => {
     const target = path.join(root, "no", "where.json");
     expect(() => writeFileAtomic(target, "x")).toThrow();
-    expect(fs.existsSync(tmpOf(target))).toBe(false);
+    expect(leftoverTemps(target)).toEqual([]);
+    expect(fs.readdirSync(root).filter((n) => n.includes(".csm-tmp"))).toEqual([]);
   });
 
   it.skipIf(process.platform === "win32")(
@@ -60,8 +66,8 @@ describe("writeFileAtomic", () => {
       writeFileAtomic(link, "new");
       expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
       expect(fs.readFileSync(real, "utf-8")).toBe("new");
-      expect(fs.existsSync(tmpOf(link))).toBe(false);
-      expect(fs.existsSync(tmpOf(real))).toBe(false);
+      expect(leftoverTemps(link)).toEqual([]);
+      expect(leftoverTemps(real)).toEqual([]);
     },
   );
 
