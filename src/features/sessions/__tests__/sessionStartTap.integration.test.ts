@@ -22,6 +22,13 @@ describe("SessionStart isolated subprocess chain", () => {
         } }],
       });
       fs.writeFileSync(hookPath, built.outputFiles[0].contents);
+      if (process.platform === "win32") {
+        // The hook's process query is bounded (8 s) because Claude waits for
+        // it. On a fresh machine (a CI runner) the first CIM query starts the
+        // WMI service and can take longer, so warm it once, outside the timing.
+        spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+          "Get-CimInstance Win32_Process -Property ProcessId | Out-Null"], { timeout: 60_000, windowsHide: true });
+      }
       const fakeCli = `const cp=require('child_process'); const result=cp.spawnSync(process.execPath,[${JSON.stringify(hookPath)}], {input:JSON.stringify({session_id:'fake-session',cwd:${JSON.stringify(dir)}}),encoding:'utf8',timeout:10000,windowsHide:true}); if(result.status!==0) throw new Error(result.stderr||'hook failed'); console.log(JSON.stringify({pid:process.pid}));`;
       const result = spawnSync(process.execPath, ["-e", fakeCli], { encoding: "utf8", timeout:15000, windowsHide:true });
       expect(result.status, result.stderr).toBe(0);
@@ -34,5 +41,5 @@ describe("SessionStart isolated subprocess chain", () => {
       // mkdtemp and the dirname assertion constrain cleanup to this test's Temp child.
       fs.rmSync(dir, { recursive: true, force: true });
     }
-  }, 20_000);
+  }, 90_000);
 });

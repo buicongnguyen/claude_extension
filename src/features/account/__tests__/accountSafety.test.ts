@@ -7,7 +7,9 @@ const fixture = vi.hoisted(() => {
   const f = require("fs") as typeof import("fs");
   const p = require("path") as typeof import("path");
   const o = require("os") as typeof import("os");
-  const home = f.mkdtempSync(p.join(o.tmpdir(), "manager-review-"));
+  // realpath: macOS tmpdir is a symlink (/var -> /private/var), and writes
+  // land on the real path, so path-matching failure injection must use it.
+  const home = f.realpathSync(f.mkdtempSync(p.join(o.tmpdir(), "manager-review-")));
   return { home, claude: p.join(home, ".claude"), vault: p.join(home, "vault"), json: p.join(home, ".claude.json") };
 });
 vi.mock("os", async (original) => ({ ...(await original<typeof import("os")>()), homedir: () => fixture.home }));

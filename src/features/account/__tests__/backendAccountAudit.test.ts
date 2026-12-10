@@ -7,7 +7,9 @@ const fixture = vi.hoisted(() => {
   const fileSystem = require("fs") as typeof import("fs");
   const paths = require("path") as typeof import("path");
   const os = require("os") as typeof import("os");
-  const home = fileSystem.mkdtempSync(paths.join(os.tmpdir(), "manager-backend-audit-"));
+  // realpath: macOS tmpdir is a symlink (/var -> /private/var), and writes
+  // land on the real path, so path-matching failure injection must use it.
+  const home = fileSystem.realpathSync(fileSystem.mkdtempSync(paths.join(os.tmpdir(), "manager-backend-audit-")));
   return { home, claude: paths.join(home, ".claude"), vault: paths.join(home, "vault"), json: paths.join(home, ".claude.json") };
 });
 const audit = vi.hoisted(() => ({ event: vi.fn(), lockFailure: null as null | { reason: "busy" | "unavailable"; lock: string; detail?: string } }));
